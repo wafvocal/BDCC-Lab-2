@@ -4,11 +4,14 @@ Everything here works on the small per-month profile tables written by
 :mod:`clickroutes.preparation`, so none of it touches the 30 GB of raw
 files again.
 """
+import subprocess
+
 import numpy as np
 import pandas as pd
 
 from . import config
-from .preparation import analysis_key, cached_table, days_in_month
+from .preparation import (QUANTILES, analysis_key, cached_table,
+                          coverage_table, days_in_month)
 
 LABEL_ORDER = ('other-search', 'other-empty', 'other-internal',
                'other-external', 'other-other', '(article)', '(null)')
@@ -105,7 +108,7 @@ def _range(series, unit=''):
     """Format min / median / max of a series, in millions if asked."""
     scale = 1e6 if unit == 'M' else 1
     values = [series.min(), series.median(), series.max()]
-    return ' / '.join(f'{v / scale:,.2f}{unit}' for v in values)
+    return ' / '.join(f'{value / scale:,.2f}{unit}' for value in values)
 
 
 def column_table(monthly, labels):
@@ -126,12 +129,15 @@ def column_table(monthly, labels):
     usable = labels[labels['valid']]
     views = usable.groupby('prev_label')['n'].sum()
     article_share = 100 * views.get('(article)', 0) / views.sum()
-    n_labels = int(sum(str(k).startswith('other-') for k in views.index))
+    n_labels = int(sum(str(label).startswith('other-')
+                       for label in views.index))
     type_views = usable.groupby('type')['n'].sum()
-    type_text = ', '.join(f'{k} {100 * v / type_views.sum():.1f}%'
-                          for k, v in type_views.sort_values(
+    type_text = ', '.join(f'{label} {100 * value / type_views.sum():.1f}%'
+                          for label, value in type_views.sort_values(
                               ascending=False).items())
-    q = {f'p{p}': monthly[f'n_p{p}'] for p in (25, 50, 75, 90, 99)}
+    percentiles = {f'p{percentile}': monthly[f'n_p{percentile}']
+                   for percentile in (round(100 * quantile)
+                                      for quantile in QUANTILES)}
     rows = [
         ('prev', 'string', 'Mapped referrer: an article title or one of '
          'five other-* labels', int(monthly['null_prev'].sum()),
@@ -147,8 +153,9 @@ def column_table(monthly, labels):
         ('n', 'long', 'Requests for the pair in the month',
          int(monthly['null_n'].sum()),
          f'min {monthly["n_min"].min():,}; median of monthly medians '
-         f'{q["p50"].median():,.0f}; monthly p99 {q["p99"].min():,.0f} to '
-         f'{q["p99"].max():,.0f}; max {monthly["n_max"].max():,}'),
+         f'{percentiles["p50"].median():,.0f}; monthly p99 '
+         f'{percentiles["p99"].min():,.0f} to '
+         f'{percentiles["p99"].max():,.0f}; max {monthly["n_max"].max():,}'),
     ]
     return pd.DataFrame(rows, columns=['column', 'type', 'meaning',
                                        'nulls', 'statistics'])
@@ -364,29 +371,6 @@ def main_page_table(monthly):
     return table.drop(columns='days')
 
 
-def n_cdf(n_bins):
-    """Cumulative share of rows and requests by pair size, all months.
-
-    Parameters
-    ----------
-    n_bins : pandas.DataFrame
-        The ``n_bins`` profile table (log2 bins of n).
-
-    Returns
-    -------
-    pandas.DataFrame
-        ``lower`` (smallest n in the bin), share of rows and of requests
-        in the bin, and their cumulative shares (%).
-    """
-    table = n_bins.groupby('log2_bin', as_index=False)[['rows', 'n']].sum()
-    table['lower'] = 2.0 ** table['log2_bin']
-    table['rows_%'] = 100 * table['rows'] / table['rows'].sum()
-    table['requests_%'] = 100 * table['n'] / table['n'].sum()
-    table['cum_rows_%'] = table['rows_%'].cumsum()
-    table['cum_requests_%'] = table['requests_%'].cumsum()
-    return table
-
-
 def truncation_table(monthly):
     """Share of usable rows and requests in small pairs.
 
@@ -418,34 +402,6 @@ def truncation_table(monthly):
                 100 * last[views_col] / last['valid_views'],
         })
     return pd.DataFrame(rows)
-
-
-def top_referrers(top_prev, k=12):
-    """Articles that most often send readers to other articles.
-
-    Parameters
-    ----------
-    top_prev : pandas.DataFrame
-        The ``top_prev`` profile table (each month's top 10 referrers).
-    k : int
-        Number of rows.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Referrer, months in a monthly top 10, and requests per day over
-        those months.
-    """
-    table = top_prev.copy()
-    table['days'] = table['month'].map(days_in_month)
-    grouped = table.groupby('prev').agg(months_in_top10=('month', 'count'),
-                                        requests=('n', 'sum'),
-                                        days=('days', 'sum'))
-    grouped['requests_per_day'] = grouped['requests'] / grouped['days']
-    return (grouped.sort_values(['months_in_top10', 'requests_per_day'],
-                                ascending=False)
-            .head(k).reset_index()[['prev', 'months_in_top10',
-                                    'requests_per_day']])
 
 
 def unattributed_heavy(spark):
@@ -493,6 +449,136 @@ def unattributed_heavy(spark):
         WHERE month = '{last}' AND curr <> '{main}'
           AND n_total / days >= {floor}
           AND n_unattributed >= {share} * n_total
-        ORDER BY requests_per_day DESC
-        LIMIT 12""").toPandas())
+        ORDER BY requests_per_day DESC, curr
+        LIMIT {config.HEAVY_EXAMPLES}""").toPandas())
     return by_month, latest
+
+
+def file_summary(files, found):
+    """Print what the archive holds and return the coverage table.
+
+    Parameters
+    ----------
+    files : pandas.DataFrame
+        Files inside the study window, from
+        :func:`clickroutes.preparation.discover_files`.
+    found : pandas.DataFrame
+        Every English monthly file in the folder.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Output of :func:`clickroutes.preparation.coverage_table`. The
+        printed lines give the files found and those inside the window,
+        the compressed size, and the months the archive never
+        published, which are the gaps in every later time series.
+    """
+    coverage = coverage_table(files)
+    missing = coverage.loc[~coverage['present'], 'month'].tolist()
+    outside = len(found) - len(files)
+    gigabytes = files['gz_bytes'].sum() / 2 ** 30
+    print(f'English monthly files found: {len(found)} '
+          f'({outside} outside {config.FIRST_MONTH} to '
+          f'{config.LAST_MONTH})')
+    print(f'Files in the window: {len(files)} '
+          f'of {config.FILES_IN_ARCHIVE} expected')
+    print(f'Compressed size: {gigabytes:.1f} GB')
+    print(f'Missing months ({len(missing)}): {", ".join(missing)}')
+    return coverage
+
+
+def disk_usage(files):
+    """Run ``du -sch`` on the monthly files and print its total line.
+
+    ``du -h`` reports binary gigabytes and rounds up, so its total
+    is the compressed size of :func:`file_summary` rounded up to a
+    whole gigabyte.
+
+    Parameters
+    ----------
+    files : pandas.DataFrame
+        Output of :func:`clickroutes.preparation.discover_files`.
+    """
+    try:
+        result = subprocess.run(['du', '-sch', *files['path']],
+                                capture_output=True, text=True,
+                                check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        total = f'du -sch could not run ({type(error).__name__})'
+    else:
+        # The last line of du -c is the grand total, tab-separated
+        total = ' '.join(result.stdout.splitlines()[-1].split())
+    print(f'du -sch on the {len(files)} files: {total}')
+
+
+def conversion_table(log):
+    """Summarize what the conversion read, wrote and kept.
+
+    Parameters
+    ----------
+    log : pandas.DataFrame
+        Output of :func:`clickroutes.preparation.conversion_log`, one
+        row per converted month.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``measure`` and ``value``. Sizes are in GB, and the time is the
+        sum over every batch of every session, because the conversion
+        resumes after an interruption.
+    """
+    megabytes_per_gigabyte = 1024
+    seconds = log[['stage_seconds', 'profile_seconds',
+                   'aggregate_seconds']].to_numpy().sum()
+    rows = [
+        ('Months converted', len(log)),
+        ('Compressed input (GB)',
+         log['gz_mb'].sum() / megabytes_per_gigabyte),
+        ('Pair-level Parquet if every month were kept (GB)',
+         log['stage_mb'].sum() / megabytes_per_gigabyte),
+        ('Growth from gzip to Parquet (x)',
+         log['stage_mb'].sum() / log['gz_mb'].sum()),
+        ('Kept month x article x route table (GB)',
+         log['article_table_mb'].sum() / megabytes_per_gigabyte),
+        ('Stage, profile and aggregate time (minutes)', seconds / 60),
+    ]
+    return pd.DataFrame(rows, columns=['measure', 'value'], dtype=object)
+
+
+def main_page_summary(monthly):
+    """Main_Page traffic in the first, last and median month.
+
+    Parameters
+    ----------
+    monthly : pandas.DataFrame
+        Output of :func:`monthly_profile`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Three rows of :func:`main_page_table`: the first month, the
+        last month, and a median row that stands for the months in
+        between.
+    """
+    table = main_page_table(monthly)
+    median_row = table.median(numeric_only=True)
+    median_row['month'] = 'median month'
+    return pd.concat([table.head(1), table.tail(1),
+                      median_row.to_frame().T], ignore_index=True)
+
+
+def label_summary(label_sets, violations):
+    """Print how well the labels and the type column agree.
+
+    Parameters
+    ----------
+    label_sets : pandas.DataFrame
+        Output of :func:`label_sets`.
+    violations : pandas.DataFrame
+        Output of :func:`type_violations`.
+    """
+    expected_months = int(label_sets['as_expected'].sum())
+    contradicting = int(violations['rows'].sum()) if len(violations) else 0
+    print(f'Months with exactly the five documented labels: '
+          f'{expected_months} of {len(label_sets)}')
+    print(f'Rows whose type contradicts their label: {contradicting}')

@@ -22,7 +22,7 @@ decomposition
 explore
     Descriptive tables for the raw-data section.
 checks
-    Release-artifact flags, robustness reruns and reconciliation checks.
+    Release-artifact flags, stability reruns and reconciliation checks.
 timing
     Wall-clock timing of the slow steps.
 plots

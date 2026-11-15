@@ -32,7 +32,7 @@ def top_titles_sql(months=None, limit=None, view='article_routes'):
     limit = limit or config.TOP_N
     month_filter = ''
     if months:
-        listed = ', '.join(f"'{m}'" for m in months)
+        listed = ', '.join(f"'{month}'" for month in months)
         month_filter = f'AND month IN ({listed})'
     return f"""
     SELECT curr, SUM(n_total / days) AS views_per_day
@@ -69,7 +69,7 @@ def rank_table(spark, months=None):
     """
     top = spark.sql(top_titles_sql(months)).toPandas()
     top.insert(0, 'rank', np.arange(1, len(top) + 1))
-    top['cohort'] = [assign_cohort(r) for r in top['rank']]
+    top['cohort'] = [assign_cohort(rank) for rank in top['rank']]
     return top
 
 
@@ -132,7 +132,8 @@ def monthly_cohort_sql(columns):
     """
     rest = config.REST_COHORT
     main = config.EXCLUDED_TITLE
-    sums = ',\n           '.join(f'SUM(a.{c}) AS {c}' for c in columns)
+    sums = ',\n           '.join(f'SUM(a.{column}) AS {column}'
+                                 for column in columns)
     return f"""
     SELECT /*+ BROADCAST(r, b) */
            a.month, a.days,
@@ -170,8 +171,8 @@ def build_monthly_cohort(spark, article_table):
         One row per month, cohort, base-year cohort and Main_Page flag,
         also registered as the view ``monthly_cohort``.
     """
-    columns = [c for c in article_table.columns
-               if c.startswith(('n_', 'pairs'))]
+    columns = [column for column in article_table.columns
+               if column.startswith(('n_', 'pairs'))]
     key = analysis_key(top_n=config.TOP_N, cohorts=config.COHORTS,
                        excluded=config.EXCLUDED_TITLE,
                        base_year=config.RANKING_BASE_YEAR, columns=columns)
@@ -186,10 +187,10 @@ def build_monthly_cohort(spark, article_table):
 
 def cohort_order(table, column='cohort'):
     """Sort a table by the fixed cohort order (top cohort first)."""
-    order = {name: i for i, name in enumerate(config.COHORT_ORDER)}
+    order = {name: index for index, name in enumerate(config.COHORT_ORDER)}
     return (table.assign(_order=table[column].map(order))
-            .sort_values(['_order'] + [c for c in ('route', 'month')
-                                       if c in table.columns])
+            .sort_values(['_order'] + [column for column in ('route', 'month')
+                                       if column in table.columns])
             .drop(columns='_order').reset_index(drop=True))
 
 
@@ -214,3 +215,37 @@ def concentration(monthly):
     grouped['share_%'] = 100 * grouped['n_total'] / grouped.groupby(
         'month')['n_total'].transform('sum')
     return pd.DataFrame(grouped)
+
+
+def cohort_change_table(change, held, early, late):
+    """One row per cohort: the change in each route and its weight.
+
+    Parameters
+    ----------
+    change : pandas.DataFrame
+        :func:`clickroutes.routes.period_change` by cohort and route.
+    held : pandas.DataFrame
+        Output of :func:`concentration`.
+    early, late : list of str
+        Matched months of the two periods.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The change in each route's share within the cohort
+        (percentage points), then the cohort's share of all arrivals
+        in each period (%), pooled over the matched months from
+        per-day views, the way the route shares are pooled.
+    """
+    pivot = change.pivot(index='cohort', columns='route',
+                         values='change_pp')
+    pivot = pivot[list(config.ROUTES)].rename_axis(columns=None)
+    pivot = cohort_order(pivot.reset_index())
+    weight = held[held['month'].isin(list(early) + list(late))].copy()
+    weight['period'] = weight['month'].isin(late).map(
+        {False: f'share_of_all_{config.EARLY_YEAR}_%',
+         True: f'share_of_all_{config.LATE_YEAR}_%'})
+    weight = (weight.groupby(['cohort', 'period'])['views_per_day'].sum()
+              .unstack('period'))
+    weight = 100 * weight / weight.sum()
+    return pivot.merge(weight.reset_index(), on='cohort')

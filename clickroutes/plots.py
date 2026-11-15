@@ -1,9 +1,11 @@
 """Every figure in the report, drawn with one fixed, validated palette.
 
-Colour follows the entity: each route and each cohort keeps the same
-colour in every figure. Route colours are the first five slots of a
-colour-blind-checked categorical palette; cohorts are ordered, so they use
-light-to-dark steps of one blue. Lines break at missing months instead of
+Color follows the entity: each route and each cohort keeps the same
+color in every figure, and gray marks context. Route colors are the
+first five slots of a color-blind-checked categorical palette;
+cohorts are ordered, so they use light-to-dark steps of one blue.
+Each figure states its finding in a bold headline and its unit in a
+plain subtitle. Lines break at missing months instead of
 joining across them, and the two reference events are drawn as thin
 annotations, not as causes.
 """
@@ -13,10 +15,10 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 
 from . import config
+from .decomposition import matched_months
 from .preparation import month_range
 
 SURFACE = '#fcfcfb'
@@ -32,7 +34,10 @@ ROUTE_COLORS = {'search': '#2a78d6', 'link': '#eb6834',
                 'unattributed': '#1baf7a', 'wikimedia': '#eda100',
                 'external': '#e87ba4'}
 COHORT_COLORS = dict(zip(config.COHORT_ORDER,
-                         ('#0d366b', '#1c5cab', '#3987e5', '#86b6ef')))
+                         ('#06234a', '#1868c6', '#5aa3ef',
+                          '#b7d8fa')))
+# Width of every chart in inches, so that all figures share one scale
+FIGURE_WIDTH = 11.0
 
 
 def apply_style():
@@ -49,6 +54,7 @@ def apply_style():
         'axes.titleweight': 'bold', 'axes.titlelocation': 'left',
         'axes.spines.top': False, 'axes.spines.right': False,
         'axes.grid': True, 'axes.grid.axis': 'y', 'grid.color': GRID,
+        'axes.axisbelow': True,
         'grid.linewidth': 0.8, 'grid.linestyle': '-',
         'xtick.color': INK_2, 'ytick.color': INK_2,
         'xtick.labelsize': 9, 'ytick.labelsize': 9, 'font.size': 10,
@@ -74,7 +80,7 @@ def save(fig, name):
 def _calendar():
     """All months of the window and their dates (middle of the month)."""
     months = month_range(config.FIRST_MONTH, config.LAST_MONTH)
-    dates = pd.to_datetime([f'{m}-15' for m in months])
+    dates = pd.to_datetime([f'{month}-15' for month in months])
     return months, dates
 
 
@@ -102,119 +108,174 @@ def _time_axis(ax, label_years=True):
         ax.tick_params(labelbottom=False)
 
 
-def _events(ax, top=True):
-    """Thin reference lines for COVID-19 and ChatGPT, labelled once."""
+def _events(ax, top=True, inside=False):
+    """Thin reference lines for COVID-19 and ChatGPT.
+
+    The label is drawn once per figure: above the axes by
+    default, or just inside the top of the panel when ``inside``
+    is set, which leaves the space above the panel to its title.
+    """
     for month, label in config.EVENTS.items():
         when = pd.Timestamp(f'{month}-15')
-        ax.axvline(when, color=MUTED if top else AXIS, linewidth=0.8,
-                   zorder=0)
-        if top:
-            ax.annotate(label, (when, 1), xycoords=('data', 'axes fraction'),
+        ax.axvline(when, color=MUTED if top else AXIS,
+                   linewidth=0.8, zorder=0)
+        if top and inside:
+            ax.annotate(label, (when, 1),
+                        xycoords=('data', 'axes fraction'),
+                        xytext=(3, -4), textcoords='offset points',
+                        ha='left', va='top', fontsize=7.5,
+                        color=INK_2)
+        elif top:
+            ax.annotate(label, (when, 1),
+                        xycoords=('data', 'axes fraction'),
                         xytext=(0, 3), textcoords='offset points',
-                        ha='center', va='bottom', fontsize=8, color=INK_2)
+                        ha='center', va='bottom', fontsize=8,
+                        color=INK_2)
 
 
-def _end_label(ax, series, text, color_dot):
-    """Direct label at the last non-missing point of a line."""
-    clean = series.dropna()
-    if clean.empty:
-        return
-    ax.plot(clean.index[-1], clean.iloc[-1], 'o', ms=5, color=color_dot,
-            mec=SURFACE, mew=1.2, zorder=4)
-    ax.annotate(text, (clean.index[-1], clean.iloc[-1]),
-                xytext=(6, 0), textcoords='offset points', va='center',
+def _end_labels(ax, items):
+    """Label several lines at their last point without overlapping.
+
+    Labels are sorted by height and pushed apart by at least a twentieth
+    of the vertical axis, so two lines that end close together keep
+    readable labels. Call it after the vertical limits are set.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Axes holding the lines.
+    items : list of tuple
+        ``(series, text, color)`` for each line.
+    """
+    low, high = ax.get_ylim()
+    gap = (high - low) / 20
+    ends = []
+    for series, text, color in items:
+        clean = series.dropna()
+        if not clean.empty:
+            ends.append([clean.iloc[-1], clean.index[-1], clean.iloc[-1],
+                         text, color])
+    ends.sort(key=lambda end: end[0])
+    for index in range(1, len(ends)):
+        ends[index][2] = max(ends[index][2], ends[index - 1][2] + gap)
+    for value, when, place, text, color in ends:
+        ax.plot(when, value, 'o', ms=5, color=color, mec=SURFACE,
+                mew=1.2, zorder=4)
+        ax.text(when + pd.Timedelta(days=45), place, text, va='center',
                 fontsize=8.5, color=INK)
 
 
 # ------------------------------------------------------------- figure 1 ----
-def _box(ax, x, y, w, h, title, body, face, edge, dark=False):
-    """Draw one rounded box with a bold title and wrapped body text."""
-    ax.add_patch(FancyBboxPatch((x, y), w, h,
-                                boxstyle='round,pad=0.25,rounding_size=1.0',
-                                fc=face, ec=edge, lw=0.9))
+def _box(ax, left, bottom, width, height, title, body, face, edge,
+         footer='', dark=False):
+    """Draw one rounded box: a bold title, wrapped text and a footer.
+
+    The text is wrapped to the box width less a margin on each side,
+    so no line reaches the border.
+    """
+    ax.add_patch(FancyBboxPatch((left, bottom), width, height,
+                                boxstyle='round,pad=0,rounding_size=1.2',
+                                fc=face, ec=edge, lw=1.0))
     title_color = '#ffffff' if dark else INK
     body_color = '#ffffff' if dark else INK_2
-    ax.text(x + w / 2, y + h - 1.6, title, ha='center', va='top',
-            fontsize=9.5, weight='bold', color=title_color)
-    ax.text(x + w / 2, y + h - 5.4, textwrap.fill(body, int(w * 1.9)),
-            ha='center', va='top', fontsize=7.8, color=body_color,
-            linespacing=1.35)
+    middle = left + width / 2
+    # About 1.45 characters of body text fit in one horizontal unit
+    wrapped = textwrap.fill(body, max(12, int((width - 4) * 1.6)))
+    ax.text(middle, bottom + height - 2.2, title, ha='center', va='top',
+            fontsize=10.5, weight='bold', color=title_color)
+    ax.text(middle, bottom + height - 5.6, wrapped, ha='center',
+            va='top', fontsize=8.8, color=body_color, linespacing=1.4)
+    if footer:
+        ax.text(middle, bottom + 1.8, footer, ha='center', va='bottom',
+                fontsize=8.2, color=POSITIVE, weight='bold')
 
 
 def _arrow(ax, start, end):
     """Plain arrow between two points."""
     ax.annotate('', xy=end, xytext=start,
-                arrowprops={'arrowstyle': '-|>', 'color': MUTED, 'lw': 1.1,
+                arrowprops={'arrowstyle': '-|>', 'color': MUTED, 'lw': 1.2,
                             'shrinkA': 0, 'shrinkB': 0})
 
 
 def pipeline_diagram():
-    """Figure 1: the pipeline from raw files to the answer.
+    """Figure 1: the pipeline, from the raw files to the answer.
+
+    The diagram shows the flow only: three preparation steps, the four
+    analyses numbered as the parts of the question with the section
+    that reports each, and the answer they lead to.
 
     Returns
     -------
     matplotlib.figure.Figure
         The diagram.
     """
-    fig, ax = plt.subplots(figsize=(13, 6.4))
+    fig, ax = plt.subplots(figsize=(11.5, 6.4))
     ax.set_xlim(0, 100)
-    ax.set_ylim(0, 62)
+    ax.set_ylim(0, 66)
     ax.axis('off')
-    prep = [
-        ('77 monthly files', 'English clickstream, Nov 2017 to Mar 2026; '
-         'tab-separated .gz, about 30 GB and 2.48 billion rows'),
-        ('Read', 'Explicit 4-column schema, no header, quoting off, '
-         'corrupt-record column; month from the file name'),
-        ('Stage and profile', 'A batch of months as Parquet: nulls, '
-         'malformed lines, labels by type, duplicates, size of n'),
-        ('Map and aggregate', 'One CASE maps prev to 5 routes; month x '
-         'article x route sums for all pairs and n >= 50, 100'),
-        ('Filter and scale', 'Drop malformed rows, set Main_Page aside, '
-         'divide by days in the month'),
+    margin, span = 4.0, 92.0
+    steps = [
+        ('Read', '77 monthly files, 2.48 billion (referrer, article) '
+         'pairs'),
+        ('Profile and map', 'Check every row, then assign one of five '
+         'routes'),
+        ('Keep one table', 'Requests by month, article and route'),
     ]
-    width, gap, y_prep = 17.0, 3.0, 43.0
-    for i, (title, body) in enumerate(prep):
-        x = 1 + i * (width + gap)
-        _box(ax, x, y_prep, width, 14.5, title, body, '#f0efec', AXIS)
-        if i:
-            _arrow(ax, (x - gap + 0.2, y_prep + 7.2), (x - 0.2,
-                                                       y_prep + 7.2))
+    gap = 5.5
+    width = (span - gap * (len(steps) - 1)) / len(steps)
+    step_bottom, step_height = 45.0, 13.0
+    for index, (title, body) in enumerate(steps):
+        left = margin + index * (width + gap)
+        _box(ax, left, step_bottom, width, step_height, title, body,
+             '#f0efec', AXIS)
+        if index:
+            _arrow(ax, (left - gap + 0.4, step_bottom + step_height / 2),
+                   (left - 0.4, step_bottom + step_height / 2))
     analyses = [
-        ('Q1 Route composition', 'SUM by month and route, window shares; '
-         'search over all and over attributed views'),
-        ('Q2 Popularity cohorts', 'Top 10,000 by ORDER BY ... LIMIT, '
-         'broadcast join; ranks 1-100, 101-1,000, 1,001-10,000, tail'),
-        ('Q3 Where the change comes from', '2018 vs 2025 matched months, '
-         'full outer join on title; within, between, entry, exit'),
-        ('Q4 Checks', 'Main_Page in, unattributed out, 2018 ranking, '
-         'pairs n >= 50 / 100; totals reconcile'),
+        ('(1) Route mix', 'Shares by month, and requests per day by route',
+         'Section 7.1'),
+        ('(2) Popularity cohorts', 'The top 100 articles against the '
+         'long tail', 'Section 7.2'),
+        ('(3) Sources of change', 'Same articles reached differently, '
+         'or readers moving', 'Section 7.3'),
+        ('(4) Stability', 'Every finding under other handling '
+         'choices', 'Section 8'),
     ]
-    width_q, gap_q, y_q = 22.0, 2.67, 19.5
-    bus = y_q + 16.5
-    ax.plot([1 + width_q / 2, 1 + 3 * (width_q + gap_q) + width_q / 2],
-            [bus, bus], color=MUTED, lw=1.1)
-    last_x = 1 + 4 * (width + gap) + width / 2
-    ax.plot([last_x, last_x], [y_prep - 0.4, bus], color=MUTED, lw=1.1)
-    ax.plot([1 + 3 * (width_q + gap_q) + width_q / 2, last_x],
-            [bus, bus], color=MUTED, lw=1.1)
-    for i, (title, body) in enumerate(analyses):
-        x = 1 + i * (width_q + gap_q)
-        _arrow(ax, (x + width_q / 2, bus), (x + width_q / 2, y_q + 13.4))
-        _box(ax, x, y_q, width_q, 13.0, title, body, '#e6effb', '#9ec5f4')
-        _arrow(ax, (x + width_q / 2, y_q - 0.4), (x + width_q / 2, 10.6))
-    _box(ax, 1, 2.0, 98, 8.2, 'Answer', 'How the mix of arrival routes '
-         'changed from 2017 to 2026, described without assigning causes',
-         '#1c5cab', '#1c5cab', dark=True)
-    ax.text(1, 60.5, 'Preparation (once, Spark)', fontsize=9, color=INK_2,
-            weight='bold')
-    ax.text(1, bus + 1.2, 'Analysis (Spark SQL on the aggregated table)',
-            fontsize=9, color=INK_2, weight='bold')
+    gap_low = 4.0
+    width_low = (span - gap_low * (len(analyses) - 1)) / len(analyses)
+    low_bottom, low_height, bus = 17.0, 18.0, 39.0
+    centers = [margin + index * (width_low + gap_low) + width_low / 2
+               for index in range(len(analyses))]
+    # The kept table feeds every analysis, so one line leaves the last
+    # preparation step and branches to the four boxes below it
+    source = margin + (len(steps) - 1) * (width + gap) + width / 2
+    ax.plot([source, source], [step_bottom, bus], color=MUTED, lw=1.2)
+    ax.plot([centers[0], max(centers[-1], source)], [bus, bus],
+            color=MUTED, lw=1.2)
+    answer_top = 12.5
+    for center, (title, body, section) in zip(centers, analyses):
+        left = center - width_low / 2
+        _arrow(ax, (center, bus), (center, low_bottom + low_height + 0.3))
+        _box(ax, left, low_bottom, width_low, low_height, title, body,
+             '#e6effb', '#9ec5f4', footer=section)
+        _arrow(ax, (center, low_bottom), (center, answer_top + 0.3))
+    _box(ax, margin, 2.0, span, answer_top - 2.0, 'Answer',
+         'How the composition of arrival routes changed between '
+         'November 2017 and March 2026', '#1868c6', '#1868c6', dark=True)
+    ax.text(margin, step_bottom + step_height + 2.0,
+            'Preparation: one pass over the raw files, in Spark',
+            fontsize=9.5, color=INK_2, weight='bold')
+    ax.text(margin, bus + 1.3, 'Analysis: Spark SQL on the kept table',
+            fontsize=9.5, color=INK_2, weight='bold')
     return fig
 
 
-# ------------------------------------------------------------- figure 2 ----
+# ------------------------------------------------------------- figure 3 ----
 def coverage_grid(coverage):
-    """Figure 2: which months of the window have a file.
+    """Figure 3: which months of the window have a file.
+
+    The calendar months that both comparison years hold are outlined,
+    because they are the months every period comparison uses.
 
     Parameters
     ----------
@@ -227,12 +288,19 @@ def coverage_grid(coverage):
         Year by month grid.
     """
     years = sorted(coverage['year'].unique())
-    fig, ax = plt.subplots(figsize=(8.6, 0.42 * len(years) + 1.2))
-    for row in coverage.itertuples(index=False):
-        y = years.index(row.year)
-        ax.add_patch(Rectangle((row.month_of_year - 0.46, y - 0.42), 0.92,
-                               0.84, fc=POSITIVE if row.present else GRID,
-                               ec=SURFACE, lw=1.5))
+    present = coverage.loc[coverage['present'], 'month']
+    early, late = matched_months(present)
+    matched = set(early) | set(late)
+    fig, ax = plt.subplots(figsize=(9.2, 0.42 * len(years) + 1.2))
+    for cell in coverage.itertuples(index=False):
+        row = years.index(cell.year)
+        ax.add_patch(Rectangle(
+            (cell.month_of_year - 0.46, row - 0.42), 0.92, 0.84,
+            fc=POSITIVE if cell.present else GRID, ec=SURFACE, lw=1.5))
+        if cell.month in matched:
+            ax.add_patch(Rectangle(
+                (cell.month_of_year - 0.40, row - 0.36), 0.80, 0.72,
+                fc='none', ec=WARNING, lw=2.2, zorder=3))
     ax.set_xlim(0.4, 12.6)
     ax.set_ylim(len(years) - 0.5, -0.5)
     ax.set_xticks(range(1, 13))
@@ -244,18 +312,62 @@ def coverage_grid(coverage):
     for side in ('left', 'bottom'):
         ax.spines[side].set_visible(False)
     ax.tick_params(length=0)
-    present = int(coverage['present'].sum())
-    ax.set_title(f'{present} of {len(coverage)} months in the window have '
-                 'an English file')
-    ax.legend(handles=[Patch(fc=POSITIVE, label='File present'),
-                       Patch(fc=GRID, label='Missing from the archive')],
-              loc='upper left', bbox_to_anchor=(1.0, 1.0))
+    ax.set_title(f'{len(present)} of {len(coverage)} months in the window '
+                 'have an English file')
+    matched_label = (f'Matched months, {config.EARLY_YEAR} and '
+                     f'{config.LATE_YEAR}')
+    handles = [Patch(fc=POSITIVE, label='File present'),
+               Patch(fc=GRID, label='Missing from the archive'),
+               Patch(fc='none', ec=WARNING, lw=2.2, label=matched_label)]
+    ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(1.0, 1.0))
     return fig
 
 
-# ------------------------------------------------------------- figure 3 ----
-def volume_panels(monthly, flags):
-    """Figure 3: rows and requests per day by month, with flagged jumps.
+# ------------------------------------------------------------ headlines ----
+def _headline(fig, title):
+    """Write the finding of a figure as one bold line above its panels."""
+    fig.suptitle(title, x=0.01, ha='left', fontsize=12.5, weight='bold',
+                 color=INK)
+
+
+def _subtitle(ax, text):
+    """Name what a panel shows and its unit, in plain type."""
+    ax.set_title(text, fontsize=9.5, weight='normal', color=INK_2,
+                 loc='left')
+
+
+def _signed(value, digits=1, unit=''):
+    """Format a change with its sign and a typographic minus."""
+    return f'{value:+.{digits}f}{unit}'.replace('-', '−')
+
+
+def _flag_marks(ax, flags):
+    """Mark flagged months with small triangles along the foot of a panel.
+
+    Parameters
+    ----------
+    ax : matplotlib.axes.Axes
+        Panel with a time axis.
+    flags : pandas.DataFrame
+        Output of :func:`clickroutes.checks.release_flags` (flags).
+    """
+    if not len(flags):
+        return
+    when = pd.to_datetime([f'{month}-15' for month in flags['month']])
+    # Horizontal position in data units, vertical position in axes units,
+    # so the marks sit at the foot of the panel whatever its scale
+    ax.plot(when, [0.04] * len(when), transform=ax.get_xaxis_transform(),
+            linestyle='none', marker='^', ms=8, color=WARNING, mec=INK_2,
+            mew=0.6, zorder=5, clip_on=False)
+
+
+# ------------------------------------------------------------- figure 4 ----
+def volume_index(monthly, flags):
+    """Figure 4: pairs per month and requests per day, as one index.
+
+    Each series is divided by its mean over the months of
+    ``config.EARLY_YEAR`` and multiplied by 100, so that growth in one
+    series and not in the other shows as two lines that move apart.
 
     Parameters
     ----------
@@ -267,110 +379,128 @@ def volume_panels(monthly, flags):
     Returns
     -------
     matplotlib.figure.Figure
-        Two stacked panels sharing the time axis.
+        Two indexed lines on one axis, with a reference line at 100.
     """
-    fig, axes = plt.subplots(2, 1, figsize=(11, 5.6), sharex=True)
-    panels = [('rows', 1e6, '(prev, curr) pairs per month (millions)'),
-              ('views_per_day', 1e6,
-               'Requests per day, all usable rows (millions)')]
-    flagged = set(flags['month']) if len(flags) else set()
-    for ax, (column, scale, title) in zip(axes, panels):
-        series = _wide(monthly, column)[column] / scale
-        ax.plot(series.index, series.values, color=POSITIVE,
-                marker='o', ms=3.5, mec=SURFACE, mew=0.8)
-        marks = series[[m.strftime('%Y-%m') in flagged
-                        for m in series.index]]
-        ax.plot(marks.index, marks.values, linestyle='none', marker='^',
-                ms=8, color=WARNING, mec=INK_2, mew=0.6, zorder=5)
-        ax.set_title(title, pad=18 if ax is axes[0] else 6)
-        ax.set_ylim(bottom=0)
-        _time_axis(ax)
-        _events(ax, top=ax is axes[0])
-    axes[0].legend(handles=[
-        Line2D([], [], color=POSITIVE, marker='o', ms=3.5, label='Month'),
-        Line2D([], [], color=WARNING, marker='^', ms=8, mec=INK_2,
-               linestyle='none', label='Possible release change')],
-        loc='lower left', ncol=2)
-    fig.tight_layout()
-    return fig
-
-
-# ------------------------------------------------------------- figure 4 ----
-def n_distribution(cdf):
-    """Figure 4: cumulative share of rows and requests by pair size.
-
-    Parameters
-    ----------
-    cdf : pandas.DataFrame
-        Output of :func:`clickroutes.explore.n_cdf`.
-
-    Returns
-    -------
-    matplotlib.figure.Figure
-        Two cumulative lines on a log axis with the 50 and 100 floors.
-    """
-    fig, ax = plt.subplots(figsize=(8.6, 4.4))
-    upper = 2.0 ** (cdf['log2_bin'] + 1)
-    for column, color, text in (('cum_rows_%', POSITIVE, 'Rows (pairs)'),
-                                ('cum_requests_%', ROUTE_COLORS['link'],
-                                 'Requests')):
-        ax.plot(upper, cdf[column], color=color, marker='o', ms=4,
-                mec=SURFACE, mew=0.8, label=text)
-    for i, minimum in enumerate(config.MIN_PAIR_COUNTS):
-        ax.axvline(minimum, color=MUTED, linewidth=0.8, zorder=0)
-        ax.annotate(f'n = {minimum}', (minimum, 1),
-                    xycoords=('data', 'axes fraction'),
-                    xytext=(-3 if i == 0 else 3, 3),
-                    textcoords='offset points', fontsize=8, color=INK_2,
-                    ha='right' if i == 0 else 'left', va='bottom')
-    ax.legend(loc='lower right')
-    ax.set_xscale('log')
-    ax.set_ylim(0, 102)
-    ax.set_xlabel('n, requests per pair in the month (log scale)')
-    ax.set_ylabel('Share in pairs smaller than n (%)')
-    ax.set_title('Rows and requests in pairs smaller than n, all months',
-                 pad=18)
-    ax.grid(True, axis='x', color=GRID, linewidth=0.6)
+    year = monthly['month'].str[:4].astype(int)
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 4.4),
+                           constrained_layout=True)
+    items, growth = [], {}
+    series_list = (('rows', 'Pairs per month', INK),
+                   ('views_per_day', 'Requests per day', POSITIVE))
+    for column, name, color in series_list:
+        base = monthly.loc[year == config.EARLY_YEAR, column].mean()
+        late = monthly.loc[year == config.LATE_YEAR, column].mean()
+        growth[column] = 100 * (late / base - 1)
+        frame = monthly[['month']].assign(index=100 * monthly[column] / base)
+        line = _wide(frame, 'index')['index']
+        ax.plot(line.index, line.values, color=color, lw=2)
+        items.append((line, f'{name} ({line.dropna().iloc[-1]:.0f})',
+                      color))
+    ax.axhline(100, color=MUTED, lw=1, ls='--', zorder=1)
+    values = pd.concat([line for line, _, _ in items])
+    ax.set_ylim(10 * np.floor((values.min() - 8) / 10),
+                10 * np.ceil((values.max() + 5) / 10))
+    # The reference line is labeled at its right end with the two
+    # series, so the three labels are spaced together
+    months, dates = _calendar()
+    reference = pd.Series([100.0], index=[dates[-1]])
+    items.append((reference, f'{config.EARLY_YEAR} average', MUTED))
+    _end_labels(ax, items)
+    _flag_marks(ax, flags)
+    _time_axis(ax)
+    _events(ax, inside=True)
+    _headline(fig, f'Pairs per month grew by {growth["rows"]:.0f}% from '
+              f'{config.EARLY_YEAR} to {config.LATE_YEAR}; requests per '
+              f'day changed by {_signed(growth["views_per_day"], 0)}%')
+    _subtitle(ax, f'Index, {config.EARLY_YEAR} average = 100; triangles '
+              'mark months flagged as possible release changes')
     return fig
 
 
 # ------------------------------------------------------------- figure 5 ----
-def share_bars(shares, title):
-    """Figure 5: route shares by month as stacked columns.
+def small_pair_shares(monthly):
+    """Figure 5: how much of the data small pairs hold.
 
     Parameters
     ----------
-    shares : pandas.DataFrame
-        Output of :func:`clickroutes.routes.route_shares`.
-    title : str
-        Chart title.
+    monthly : pandas.DataFrame
+        Output of :func:`clickroutes.explore.monthly_profile`.
 
     Returns
     -------
     matplotlib.figure.Figure
-        One column per month; missing months stay empty.
+        (a) Share of all usable rows and of all usable requests held by
+        pairs below each floor of ``config.MIN_PAIR_COUNTS`` over the
+        window. (b) Their share of usable requests in each month.
     """
-    wide = _wide(shares, 'share', by='route') * 100
-    fig, ax = plt.subplots(figsize=(11, 4.6))
-    bottom = np.zeros(len(wide))
-    for route in config.ROUTES:
-        values = wide[route].fillna(0).to_numpy()
-        ax.bar(wide.index, values, width=24, bottom=bottom,
-               color=ROUTE_COLORS[route], edgecolor=SURFACE, linewidth=0.6,
-               label=config.ROUTE_NAMES[route])
-        bottom += values
-    ax.set_ylim(0, 100)
-    ax.set_ylabel('Share of arrivals (%)')
-    ax.set_title(title, pad=18)
-    _time_axis(ax)
-    _events(ax)
-    ax.legend(ncol=5, loc='upper center', bbox_to_anchor=(0.5, -0.09))
+    fig, (left, right) = plt.subplots(
+        1, 2, figsize=(FIGURE_WIDTH, 4.2), constrained_layout=True,
+        gridspec_kw={'width_ratios': [1, 1.45]})
+    shades = dict(zip(config.MIN_PAIR_COUNTS, (POSITIVE, '#06234a')))
+    whole = {}
+    for row, minimum in enumerate(config.MIN_PAIR_COUNTS):
+        rows_share = (100 * monthly[f'rows_lt{minimum}'].sum()
+                      / monthly['valid_rows'].sum())
+        views_share = (100 * monthly[f'n_lt{minimum}'].sum()
+                       / monthly['valid_views'].sum())
+        whole[minimum] = (rows_share, views_share)
+        # Rows and requests sit as a pair of bars around each floor
+        bars = ((-0.19, rows_share, INK_2, 'rows'),
+                (0.19, views_share, shades[minimum], 'requests'))
+        for offset, value, color, unit in bars:
+            left.barh(row + offset, value, height=0.34, color=color)
+            left.annotate(f'{value:.0f}% of {unit}', (value, row + offset),
+                          xytext=(5, 0), textcoords='offset points',
+                          va='center', fontsize=9, color=INK)
+    left.set_yticks(range(len(config.MIN_PAIR_COUNTS)),
+                    [f'Pairs under\n{minimum} requests'
+                     for minimum in config.MIN_PAIR_COUNTS])
+    left.invert_yaxis()
+    # The axis runs past 100 only to leave room for the bar labels
+    left.set_xlim(0, 135)
+    left.set_xticks(range(0, 101, 25))
+    left.grid(True, axis='x')
+    left.grid(False, axis='y')
+    _subtitle(left, '(a) Share of all rows and requests, whole window (%)')
+    items = []
+    for minimum in config.MIN_PAIR_COUNTS:
+        share = 100 * monthly[f'n_lt{minimum}'] / monthly['valid_views']
+        frame = monthly[['month']].assign(share=share)
+        series = _wide(frame, 'share')['share']
+        right.plot(series.index, series.values, color=shades[minimum],
+                   lw=2)
+        first = series.dropna()
+        right.annotate(f'{first.iloc[0]:.2f}%',
+                       (first.index[0], first.iloc[0]), xytext=(2, 10),
+                       textcoords='offset points', ha='left',
+                       fontsize=8.5, color=INK,
+                       bbox={'boxstyle': 'round,pad=0.15',
+                             'fc': SURFACE, 'ec': 'none'})
+        items.append((series, f'Under {minimum}: {first.iloc[-1]:.2f}%',
+                      shades[minimum]))
+    top = max(series.max() for series, _, _ in items)
+    right.set_ylim(0, 5 * np.ceil(1.25 * top / 5))
+    _end_labels(right, items)
+    _time_axis(right)
+    _subtitle(right, '(b) Share of requests, by month (%)')
+    floor = config.MIN_PAIR_COUNTS[0]
+    _headline(fig, f'Pairs under {floor} requests are '
+              f'{whole[floor][0]:.0f}% of rows but '
+              f'{whole[floor][1]:.0f}% of requests')
     return fig
 
 
 # ------------------------------------------------------------- figure 6 ----
-def volume_by_route(shares):
-    """Figure 6: requests per day for each route, one panel per route.
+def _shade_months(ax, months):
+    """Shade whole calendar months in the background of a time axis."""
+    for month in months:
+        start = pd.Timestamp(f'{month}-01')
+        end = start + pd.offsets.MonthBegin(1)
+        ax.axvspan(start, end, color=GRID, alpha=0.6, lw=0, zorder=0)
+
+
+def share_lines(shares):
+    """Figure 6: the share of each route, month by month.
 
     Parameters
     ----------
@@ -380,120 +510,258 @@ def volume_by_route(shares):
     Returns
     -------
     matplotlib.figure.Figure
-        Small multiples with independent y-axes (scales differ by 100x),
-        plus a sixth panel with all routes together.
+        One line per route on a common percent axis, labeled at its last
+        month. The three routes that move are drawn thick and the two
+        small ones thin; the matched months of the two periods are
+        shaded, and
+        the month in which links overtake unattributed arrivals is
+        marked.
     """
-    wide = _wide(shares, 'views_per_day', by='route') / 1e6
-    fig, axes = plt.subplots(2, 3, figsize=(12, 5.8), sharex=True)
-    panels = list(config.ROUTES) + ['all']
-    for ax, route in zip(axes.flat, panels):
-        if route == 'all':
-            series = wide[list(config.ROUTES)].sum(axis=1, min_count=1)
-            color, name = INK_2, 'All routes'
-        else:
-            series = wide[route]
-            color, name = ROUTE_COLORS[route], config.ROUTE_NAMES[route]
-        ax.plot(series.index, series.values, color=color, marker='o',
-                ms=2.5)
-        ax.set_title(name, fontsize=10)
-        ax.set_ylim(bottom=0)
-        _time_axis(ax)
-        _events(ax, top=False)
-    fig.tight_layout(rect=(0.02, 0, 1, 1))
-    fig.text(0.0, 0.5, 'Requests per day (millions)', rotation=90,
-             va='center', ha='left', color=INK_2, fontsize=10)
+    wide = _wide(shares, 'share', by='route') * 100
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 4.8),
+                           constrained_layout=True)
+    early, late = matched_months(sorted(shares['month'].unique()))
+    _shade_months(ax, list(early) + list(late))
+    moving = ('search', 'link', 'unattributed')
+    items = []
+    for route in config.ROUTES:
+        color = ROUTE_COLORS[route]
+        ax.plot(wide.index, wide[route], color=color,
+                lw=2 if route in moving else 1.4)
+        items.append((wide[route], config.ROUTE_NAMES[route], color))
+    ax.set_ylim(0, 10 * np.ceil(1.1 * np.nanmax(wide.to_numpy()) / 10))
+    _end_labels(ax, items)
+    both = wide[['link', 'unattributed']].dropna()
+    ahead = both.index[both['link'] > both['unattributed']]
+    # The crossing is marked only when links start below unattributed
+    # arrivals; the note sits in the empty band above the small routes
+    if len(ahead) and ahead[0] != both.index[0]:
+        when = ahead[0]
+        ax.annotate(f'Links overtake unattributed arrivals, {when:%B %Y}',
+                    xy=(when, both.loc[when, 'link']),
+                    xytext=(when, 9), fontsize=8.5, color=INK_2,
+                    ha='left', va='center',
+                    arrowprops={'arrowstyle': '-', 'color': MUTED,
+                                'lw': 0.8, 'relpos': (0, 0.5)})
+    ax.set_ylabel('Share of arrivals (%)')
+    _time_axis(ax)
+    _events(ax, inside=True)
+    _headline(fig, 'Links rose and unattributed arrivals fell; search '
+              'stayed the largest route')
+    _subtitle(ax, f'Share of arrivals by route (%); shaded: the months of '
+              f'{config.EARLY_YEAR} and {config.LATE_YEAR} that are '
+              'compared')
     return fig
 
 
 # ------------------------------------------------------------- figure 7 ----
-def search_share_lines(all_views, attributed, unattributed):
-    """Figure 7: search share with and without unattributed traffic.
+def route_change_bars(change):
+    """Figure 7: where the requests per day went between the periods.
 
     Parameters
     ----------
-    all_views, attributed : pandas.DataFrame
-        Search rows of :func:`clickroutes.routes.route_shares` for the
-        baseline and the attributed-only variant.
-    unattributed : pandas.DataFrame
-        Unattributed rows of the baseline.
+    change : pandas.DataFrame
+        Output of :func:`clickroutes.routes.period_change` over all
+        requests.
 
     Returns
     -------
     matplotlib.figure.Figure
-        Three lines in percent on one axis.
+        One bar per route for the change in mean requests per day,
+        largest gain first, and one bar for all routes together; a
+        column on the right gives the mean per day in each period.
     """
-    fig, ax = plt.subplots(figsize=(11, 4.4))
-    lines = [(attributed, ROUTE_COLORS['link'],
-              'Search, share of attributed views'),
-             (all_views, ROUTE_COLORS['search'],
-              'Search, share of all views'),
-             (unattributed, ROUTE_COLORS['unattributed'],
-              'Unattributed, share of all views')]
-    for table, color, text in lines:
-        series = _wide(table, 'share')['share'] * 100
-        ax.plot(series.index, series.values, color=color, label=text,
-                marker='o', ms=2.5)
-        _end_label(ax, series, f'{series.dropna().iloc[-1]:.1f}%', color)
-    ax.set_ylim(0, 100)
-    ax.set_ylabel('Share (%)')
-    ax.set_title('Search share depends on whether unattributed arrivals '
-                 'are counted', pad=18)
-    _time_axis(ax)
-    _events(ax)
-    ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.09), ncol=3)
+    table = change.set_index('route')
+    early = table['views_per_day_early'] / 1e6
+    late = table['views_per_day_late'] / 1e6
+    delta = (late - early).sort_values(ascending=False)
+    order = list(delta.index)
+    names = [config.ROUTE_NAMES[route] for route in order] + ['All routes']
+    values = list(delta) + [delta.sum()]
+    colors = [ROUTE_COLORS[route] for route in order] + [INK_2]
+    levels = [(early[route], late[route]) for route in order]
+    levels.append((early.sum(), late.sum()))
+    # The total sits a little apart from the routes it adds up
+    rows = list(range(len(order))) + [len(order) + 0.5]
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 4.2),
+                           constrained_layout=True)
+    ax.barh(rows, values, color=colors, height=0.62)
+    ax.axvline(0, color=INK_2, lw=1)
+    for row, value in zip(rows, values):
+        side = 1 if value >= 0 else -1
+        ax.annotate(_signed(value, 1, ' M'), (value, row),
+                    xytext=(6 * side, 0), textcoords='offset points',
+                    ha='left' if side > 0 else 'right', va='center',
+                    fontsize=9.5, color=INK, weight='bold')
+    ax.set_yticks(rows, names)
+    ax.invert_yaxis()
+    span = max(abs(value) for value in values)
+    ax.set_xlim(-1.3 * span, 1.3 * span)
+    ax.set_xlabel('Change in requests per day (millions)')
+    ax.grid(True, axis='x')
+    ax.grid(False, axis='y')
+    # The right-hand column uses axes units across and data units down,
+    # so each level lines up with its bar outside the plotting area
+    across = ax.get_yaxis_transform()
+    ax.text(1.03, -0.75, f'{config.EARLY_YEAR} → {config.LATE_YEAR}',
+            transform=across, fontsize=9, color=INK_2, weight='bold')
+    for row, (before, after) in zip(rows, levels):
+        ax.text(1.03, row, f'{before:.1f} → {after:.1f}',
+                transform=across, va='center', fontsize=9, color=INK_2)
+    gainer = config.ROUTE_NAMES[order[0]]
+    _headline(fig, f'{gainer} arrivals rose by {values[0]:.1f} million a '
+              f'day; all routes together changed by '
+              f'{_signed(values[-1], 1)} million')
+    _subtitle(ax, f'Mean requests per day, matched months of '
+              f'{config.EARLY_YEAR} and {config.LATE_YEAR} (millions)')
     return fig
 
 
 # ------------------------------------------------------------- figure 8 ----
-def cohort_panels(cohort_shares, concentration):
-    """Figure 8: route shares within each popularity cohort.
+def search_share_figure(shares, shares_attributed, change_all,
+                        change_attributed):
+    """Figure 8: search share with and without unattributed arrivals.
 
     Parameters
     ----------
-    cohort_shares : pandas.DataFrame
-        :func:`clickroutes.routes.route_shares` grouped by ``cohort``.
-    concentration : pandas.DataFrame
-        Output of :func:`clickroutes.cohorts.concentration`.
+    shares, shares_attributed : pandas.DataFrame
+        :func:`clickroutes.routes.route_shares` over all requests and
+        over attributed requests only.
+    change_all, change_attributed : pandas.DataFrame
+        :func:`clickroutes.routes.period_change` of the two share tables.
 
     Returns
     -------
     matplotlib.figure.Figure
-        One panel per route plus one for each cohort's share of all
-        arrivals; one line per cohort.
+        (a) The search share over all and over attributed requests and
+        the unattributed share, by month. (b) The same three shares in
+        the matched months of the two periods.
     """
-    fig, axes = plt.subplots(2, 3, figsize=(12, 6.2), sharex=True)
-    for ax, route in zip(axes.flat, config.ROUTES):
-        part = cohort_shares[cohort_shares['route'] == route]
-        wide = _wide(part, 'share', by='cohort') * 100
-        for cohort in config.COHORT_ORDER:
-            if cohort in wide:
-                ax.plot(wide.index, wide[cohort], color=COHORT_COLORS[cohort],
-                        lw=1.8, marker='o', ms=2)
-        ax.set_title(f'{config.ROUTE_NAMES[route]} share (%)', fontsize=10)
-        ax.set_ylim(bottom=0)
-        _time_axis(ax)
-        _events(ax, top=False)
-    ax = axes.flat[5]
-    wide = _wide(concentration, 'share_%', by='cohort')
-    for cohort in config.COHORT_ORDER:
-        if cohort in wide:
-            ax.plot(wide.index, wide[cohort], color=COHORT_COLORS[cohort],
-                    lw=1.8, marker='o', ms=2)
-    ax.set_title('Cohort share of all arrivals (%)', fontsize=10)
-    ax.set_ylim(bottom=0)
-    _time_axis(ax)
-    handles = [Line2D([], [], color=COHORT_COLORS[c], lw=2,
-                      label=f'Ranks {c}' if c[0].isdigit() and '+' not in c
-                      else c) for c in config.COHORT_ORDER]
-    fig.legend(handles=handles, loc='upper center', ncol=4,
-               bbox_to_anchor=(0.5, 1.03))
-    fig.tight_layout()
+    fig, (left, right) = plt.subplots(
+        1, 2, figsize=(FIGURE_WIDTH, 4.6), sharey=True,
+        constrained_layout=True, gridspec_kw={'width_ratios': [2.3, 1]})
+    lines = [
+        ('Search share of\nattributed requests', shares_attributed,
+         change_attributed, 'search', COHORT_COLORS[config.COHORT_ORDER[0]]),
+        ('Search share of\nall requests', shares, change_all, 'search',
+         ROUTE_COLORS['search']),
+        ('Unattributed share\nof all requests', shares, change_all,
+         'unattributed', ROUTE_COLORS['unattributed']),
+    ]
+    items, moves = [], {}
+    for name, table, change, route, color in lines:
+        series = _wide(table[table['route'] == route], 'share')['share']
+        series = series * 100
+        left.plot(series.index, series.values, color=color, lw=2)
+        items.append((series, f'{series.dropna().iloc[-1]:.1f}%', color))
+        row = change.set_index('route').loc[route]
+        before, after = row['share_early_%'], row['share_late_%']
+        moves[name] = row['change_pp']
+        right.plot([0, 1], [before, after], color=color, lw=2.2,
+                   marker='o', ms=6, mec=SURFACE, mew=1.2)
+        right.annotate(f'{before:.1f}%', (0, before), xytext=(-8, 0),
+                       textcoords='offset points', ha='right',
+                       va='center', fontsize=9, color=INK)
+        right.annotate(f'{after:.1f}%', (1, after), xytext=(8, 0),
+                       textcoords='offset points', va='center',
+                       fontsize=9, color=INK)
+        right.annotate(name, (1, after), xytext=(46, 0),
+                       textcoords='offset points', va='center',
+                       fontsize=8.5, color=color, weight='bold')
+    top = max(series.max() for series, _, _ in items)
+    left.set_ylim(0, 10 * np.ceil((top + 5) / 10))
+    _end_labels(left, items)
+    left.set_ylabel('Share (%)')
+    _time_axis(left)
+    _events(left, inside=True)
+    _subtitle(left, '(a) By month (%)')
+    right.set_xlim(-0.45, 1.25)
+    right.set_xticks([0, 1], [str(config.EARLY_YEAR),
+                              str(config.LATE_YEAR)])
+    right.grid(False, axis='x')
+    _subtitle(right, '(b) Matched months (%)')
+    of_all = moves[lines[1][0]]
+    of_attributed = moves[lines[0][0]]
+    if of_all < 0 and of_attributed < 0:
+        title = (f'Search share fell by {-of_all:.1f} points of all '
+                 f'requests and by {-of_attributed:.1f} points of '
+                 'attributed requests')
+    else:
+        title = (f'Search share changed by {_signed(of_all)} points of '
+                 f'all requests and by {_signed(of_attributed)} points '
+                 'of attributed requests')
+    _headline(fig, title)
     return fig
 
 
 # ------------------------------------------------------------- figure 9 ----
+def cohort_bars(table):
+    """Figure 9: the change in search share and the weight of each cohort.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        Output of :func:`clickroutes.cohorts.cohort_change_table`.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        (a) Change in search share within each cohort between the
+        matched months (pp). (b) Each cohort's share of all arrivals in
+        the late period (%). The two panels share the cohort rows.
+    """
+    table = table.set_index('cohort').reindex(config.COHORT_ORDER)
+    weight = table[f'share_of_all_{config.LATE_YEAR}_%']
+    change = table['search']
+    first = config.COHORTS[0]
+    tail = config.REST_COHORT.split(' ')[0]
+    labels = ([f'Top {first[2]}']
+              + [f'Ranks {cohort[0]}' for cohort in config.COHORTS[1:]]
+              + [f'Long tail\n(ranks {tail})'])
+    rows = range(len(labels))
+    fig, (left, right) = plt.subplots(
+        1, 2, figsize=(FIGURE_WIDTH, 3.9), sharey=True,
+        constrained_layout=True, gridspec_kw={'width_ratios': [1.5, 1]})
+    left.barh(rows, change, height=0.6,
+              color=[POSITIVE if value >= 0 else NEGATIVE
+                     for value in change])
+    left.axvline(0, color=INK_2, lw=1)
+    for row, value in zip(rows, change):
+        side = 1 if value >= 0 else -1
+        left.annotate(_signed(value, 1, ' pp'), (value, row),
+                      xytext=(6 * side, 0), textcoords='offset points',
+                      ha='left' if side > 0 else 'right', va='center',
+                      fontsize=9.5, color=INK, weight='bold')
+    low, high = min(change.min(), 0), max(change.max(), 0)
+    pad = 0.3 * (high - low)
+    left.set_xlim(low - pad, high + pad)
+    right.barh(rows, weight, height=0.6, color=MUTED)
+    for row, value in zip(rows, weight):
+        right.annotate(f'{value:.1f}%', (value, row), xytext=(6, 0),
+                       textcoords='offset points', va='center',
+                       fontsize=9.5, color=INK)
+    right.set_xlim(0, 100)
+    left.set_yticks(list(rows), labels)
+    left.invert_yaxis()
+    for ax in (left, right):
+        ax.grid(True, axis='x')
+        ax.grid(False, axis='y')
+    _subtitle(left, f'(a) Change in search share, {config.EARLY_YEAR} '
+              f'to {config.LATE_YEAR} (pp)')
+    _subtitle(right, f'(b) Share of all arrivals, {config.LATE_YEAR} (%)')
+    rising = list(change.index[change > 0])
+    if rising == [config.COHORT_ORDER[0]]:
+        title = ('Search share fell in the cohorts that hold most '
+                 f'arrivals and rose only in the top {first[2]}')
+    else:
+        title = 'Change in search share by popularity cohort'
+    _headline(fig, title)
+    return fig
+
+
+# ------------------------------------------------------------ figure 10 ----
 def decomposition_bars(summary):
-    """Figure 9: the change in search share split into its sources.
+    """Figure 10: a bridge from the early to the late search share.
 
     Parameters
     ----------
@@ -503,85 +771,176 @@ def decomposition_bars(summary):
     Returns
     -------
     matplotlib.figure.Figure
-        Horizontal bars in percentage points, coloured by sign.
+        The early share and the late share as levels, and one step per
+        term of Equation (2) between them; each step starts where the
+        previous one ended.
     """
     row = summary.iloc[0]
-    items = [('Total change in search share', row['change_pp'], True),
-             ('Same articles, reached differently (within)',
-              row['within_pp'], False),
-             ('Readers shifted to other articles (between)',
-              row['between_pp'], False),
-             ('Articles that appeared (entry)', row['entry_pp'], False),
-             ('Articles that disappeared (exit)', row['exit_pp'], False)]
-    fig, ax = plt.subplots(figsize=(9, 3.6))
-    labels = [i[0] for i in items][::-1]
-    values = np.array([i[1] for i in items][::-1], dtype=float)
-    totals = [i[2] for i in items][::-1]
-    colors = [INK_2 if t else (NEGATIVE if v < 0 else POSITIVE)
-              for v, t in zip(values, totals)]
-    ax.barh(labels, values, height=0.55, color=colors)
-    ax.axvline(0, color=AXIS, linewidth=1)
-    span = max(np.abs(values).max(), 1e-9)
-    for y, value in enumerate(values):
-        ax.annotate(f'{value:+.2f} pp', (value, y),
-                    xytext=(5 if value >= 0 else -5, 0),
-                    textcoords='offset points', va='center',
-                    ha='left' if value >= 0 else 'right', fontsize=9,
-                    color=INK)
-    ax.set_xlim(-1.35 * span, 1.35 * span)
-    ax.set_xlabel('Percentage points')
-    ax.grid(True, axis='x')
-    ax.grid(False, axis='y')
-    ax.set_title(f'Search share {row["search_share_early_%"]:.1f}% '
-                 f'({config.EARLY_YEAR}) to '
-                 f'{row["search_share_late_%"]:.1f}% ({config.LATE_YEAR}), '
-                 'matched months')
+    early = row['search_share_early_%']
+    late = row['search_share_late_%']
+    steps = [('Same articles,\nreached differently', row['within_pp']),
+             ('Readers moved to\nother articles', row['between_pp']),
+             ('Articles that\nappeared', row['entry_pp']),
+             ('Articles that\ndisappeared', row['exit_pp'])]
+    labels = [str(config.EARLY_YEAR)] + [name for name, _ in steps]
+    labels += [str(config.LATE_YEAR)]
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 4.4),
+                           constrained_layout=True)
+    # The end points are levels, not bars, so that an axis cut close
+    # to the data does not turn their height into a false length
+    ax.hlines(early, -0.3, 0.3, color=INK_2, lw=4)
+    level = early
+    for position, (_, value) in enumerate(steps, start=1):
+        color = NEGATIVE if value < 0 else POSITIVE
+        ax.bar(position, value, bottom=level, color=color, width=0.6)
+        ax.plot([position - 1.3, position - 0.3], [level, level],
+                color=MUTED, lw=0.8)
+        top = max(level, level + value)
+        ax.annotate(_signed(value, 2, ' pp'), (position, top),
+                    xytext=(0, 4), textcoords='offset points',
+                    ha='center', va='bottom', fontsize=9, color=INK)
+        level += value
+    end = len(steps) + 1
+    ax.plot([end - 1.3, end - 0.3], [level, level], color=MUTED, lw=0.8)
+    ax.hlines(late, end - 0.3, end + 0.3, color=INK_2, lw=4)
+    for position, value in ((0, early), (end, late)):
+        ax.annotate(f'{value:.2f}%', (position, value), xytext=(0, 4),
+                    textcoords='offset points', ha='center',
+                    va='bottom', fontsize=9.5, color=INK, weight='bold')
+    ax.set_xticks(range(len(labels)), labels, fontsize=9)
+    # The axis spans the data plus a margin of one point so that
+    # steps of a fraction of a percentage point stay visible
+    ax.set_ylim(np.floor(min(early, late) - 1),
+                np.ceil(max(early, late) + 1))
+    ax.set_ylabel('Search share (%)')
+    ax.grid(True, axis='y')
+    _headline(fig, 'At baseline, most of the fall in search share comes '
+              'from the same articles')
+    _subtitle(ax, f'Search share of all requests, matched months of '
+              f'{config.EARLY_YEAR} and {config.LATE_YEAR} (%), and the '
+              'four terms of Equation (2) (pp)')
     return fig
 
 
-# ------------------------------------------------------------ figure 10 ----
-def robustness_dots(table):
-    """Figure 10: each finding under every handling choice.
+# ------------------------------------------------------------ figure 11 ----
+FINDING_NAMES = {
+    f'Search share, top {config.COHORT_ORDER[0]}':
+        f'Search share, top {config.COHORTS[0][2]}',
+    'Decomposition: within (same articles)': 'Within term (same articles)',
+    'Decomposition: between (other articles)':
+        'Between term (other articles)',
+}
+VARIANT_NAMES = {
+    'baseline': 'Baseline',
+    'Main_Page included': 'Home page\nincluded',
+    'attributed views only': 'Attributed\nrequests only',
+    'pairs with n >= 50': 'Pairs of 50+\nrequests',
+    'pairs with n >= 100': 'Pairs of 100+\nrequests',
+    f'{config.RANKING_BASE_YEAR} ranking':
+        f'{config.RANKING_BASE_YEAR}\nranking',
+}
+
+
+def _verdict_fills():
+    """Fill color and key text for each verdict of the stability rule."""
+    low, high = config.STABLE_RATIO
+    return {
+        'baseline': ('#e4e3de', 'Baseline value'),
+        'stable': ('#d3e5fb', f'Same direction, {low:g} to {high:g} '
+                   'times the baseline'),
+        'direction holds, size differs': (
+            '#fde3a7', 'Same direction, size outside that range'),
+        'direction reverses': ('#f6c0bf', 'Direction reverses'),
+    }
+
+
+def _finding_group(finding):
+    """Return 0 for whole-window shares, 1 for cohorts, 2 for terms."""
+    if finding.endswith('all articles'):
+        return 0
+    return 2 if finding.startswith('Decomposition') else 1
+
+
+def stability_grid(table):
+    """Figure 11: every finding under every handling choice.
 
     Parameters
     ----------
     table : pandas.DataFrame
-        Output of :func:`clickroutes.checks.robustness`.
+        Output of :func:`clickroutes.checks.stability_reruns`.
 
     Returns
     -------
     matplotlib.figure.Figure
-        One panel per headline finding, one dot per variant.
+        A grid with one row per finding and one column per handling
+        choice. Each cell gives the change in percentage points and is
+        colored by its verdict; a dash marks a choice that does not apply
+        to the finding.
     """
-    findings = [f'{config.ROUTE_NAMES["search"]} share, all articles',
-                f'Search share, top {config.COHORT_ORDER[0]}',
-                'Search share, long tail',
-                'Decomposition: within (same articles)']
-    findings = [f for f in findings if f in set(table['finding'])]
+    findings = list(dict.fromkeys(table['finding']))
     variants = list(dict.fromkeys(table['variant']))
-    position = {name: len(variants) - 1 - i for i, name in
-                enumerate(variants)}
-    fig, axes = plt.subplots(1, len(findings),
-                             figsize=(3.2 * len(findings), 3.8),
-                             sharey=True)
-    axes = np.atleast_1d(axes)
-    for ax, finding in zip(axes, findings):
-        part = table[table['finding'] == finding].dropna(subset=['value_pp'])
-        y = [position[v] for v in part['variant']]
-        colors = [INK if v == 'baseline' else POSITIVE
-                  for v in part['variant']]
-        ax.scatter(part['value_pp'], y, s=46, c=colors, edgecolors=SURFACE,
-                   linewidths=1.2, zorder=3)
-        ax.axvline(0, color=AXIS, linewidth=1)
-        ax.set_yticks(list(position.values()))
-        ax.set_yticklabels(list(position))
-        ax.set_ylim(-0.6, len(variants) - 0.4)
-        ax.grid(True, axis='x')
-        ax.grid(False, axis='y')
-        ax.set_title(textwrap.fill(finding, 26), fontsize=9.5)
-        ax.set_xlabel('Change (pp)')
-        low, high = part['value_pp'].min(), part['value_pp'].max()
-        pad = max(abs(low), abs(high)) * 0.25 + 1e-6
-        ax.set_xlim(min(low, 0) - pad, max(high, 0) + pad)
-    fig.tight_layout()
+    values = table.set_index(['finding', 'variant'])
+    fills = _verdict_fills()
+    # Groups of findings are set a third of a row apart
+    place = {finding: index + _finding_group(finding) / 3
+             for index, finding in enumerate(findings)}
+    label_room = 3.0
+    fig, ax = plt.subplots(figsize=(FIGURE_WIDTH, 5.6),
+                           constrained_layout=True)
+    for finding in findings:
+        top = place[finding]
+        ax.text(-0.12, top + 0.5, FINDING_NAMES.get(finding, finding),
+                ha='right', va='center', fontsize=9.5, color=INK)
+        for column, variant in enumerate(variants):
+            if (finding, variant) in values.index:
+                cell = values.loc[(finding, variant)]
+                fill = fills.get(cell['verdict'], (SURFACE, ''))[0]
+                text = _signed(cell['value_pp'], 2)
+            else:
+                fill, text = SURFACE, '—'
+            ax.add_patch(Rectangle((column + 0.04, top + 0.06), 0.92,
+                                   0.88, fc=fill, ec=GRID, lw=0.8))
+            ax.text(column + 0.5, top + 0.5, text, ha='center',
+                    va='center', fontsize=9.5,
+                    color=MUTED if text == '—' else INK,
+                    weight='bold' if variant == 'baseline' else 'normal')
+    for column, variant in enumerate(variants):
+        ax.text(column + 0.5, -0.15, VARIANT_NAMES.get(variant, variant),
+                ha='center', va='bottom', fontsize=9, color=INK_2,
+                linespacing=1.3)
+    bottom = max(place.values()) + 1
+    ax.set_xlim(-label_room, len(variants))
+    ax.set_ylim(bottom + 0.1, -1.1)
+    ax.axis('off')
+    tested = table[~table['verdict'].isin(['baseline', 'not measurable',
+                                           'no change in baseline'])]
+    agree = int((tested['verdict'] == 'stable').sum())
+    reverse = int((tested['verdict'] == 'direction reverses').sum())
+    keys = ['stable', 'direction holds, size differs',
+            'direction reverses', 'baseline']
+    ax.legend(handles=[Patch(fc=fills[key][0], ec=GRID,
+                             label=fills[key][1]) for key in keys],
+              loc='upper center', bbox_to_anchor=(0.5, 0.0), ncol=2,
+              fontsize=9)
+    endings = {0: 'none reverses its direction',
+               1: 'one reverses its direction'}
+    ending = endings.get(reverse, f'{reverse} reverse their direction')
+    _headline(fig, f'{agree} of {len(tested)} reruns agree with the '
+              f'baseline in direction and size; {ending}')
+    _subtitle(ax, f'Change from {config.EARLY_YEAR} to {config.LATE_YEAR} '
+              '(pp) of each finding under each handling choice')
     return fig
+
+
+def show_figure(fig, name):
+    """Save a figure under ``figures/`` and display it.
+
+    Parameters
+    ----------
+    fig : matplotlib.figure.Figure
+        Figure to save and show.
+    name : str
+        File name without its extension.
+    """
+    save(fig, name)
+    plt.show()

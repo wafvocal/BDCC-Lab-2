@@ -1,8 +1,8 @@
-"""Release-artifact flags, robustness reruns and reconciliation checks.
+"""Release-artifact flags, stability reruns and reconciliation checks.
 
-A result is called robust only if its direction and rough size survive
+A result is called stable only if its direction and size survive
 every handling choice; "rough size" is made operational as a ratio to the
-baseline between ``config.ROBUST_RATIO[0]`` and ``config.ROBUST_RATIO[1]``.
+baseline between ``config.STABLE_RATIO[0]`` and ``config.STABLE_RATIO[1]``.
 """
 import numpy as np
 import pandas as pd
@@ -27,15 +27,19 @@ def modified_z(values):
         ``0.6745 (x - median) / MAD``; when the MAD is zero the mean
         absolute deviation is used instead, as the authors recommend.
     """
-    x = np.asarray(values, dtype=float)
-    median = np.nanmedian(x)
-    mad = np.nanmedian(np.abs(x - median))
+    changes = np.asarray(values, dtype=float)
+    median = np.nanmedian(changes)
+    mad = np.nanmedian(np.abs(changes - median))
+    # 0.6745 is the 75th percentile of the standard normal, which
+    # makes the score comparable to an ordinary z-score
     if mad > 0:
-        return 0.6745 * (x - median) / mad
-    mean_ad = np.nanmean(np.abs(x - median))
+        return 0.6745 * (changes - median) / mad
+    mean_ad = np.nanmean(np.abs(changes - median))
+    # 1.253314 is the square root of pi / 2, the ratio of the
+    # standard deviation to the mean absolute deviation of a normal
     if mean_ad > 0:
-        return (x - median) / (1.253314 * mean_ad)
-    return np.zeros_like(x)
+        return (changes - median) / (1.253314 * mean_ad)
+    return np.zeros_like(changes)
 
 
 def release_flags(monthly, label_sets):
@@ -61,8 +65,8 @@ def release_flags(monthly, label_sets):
     """
     cols = ['month', 'rows', 'views_per_day', 'n_min']
     table = monthly[cols].copy()
-    table['before'] = [str(pd.Period(m, freq='M') - 1)
-                       for m in table['month']]
+    table['before'] = [str(pd.Period(month, freq='M') - 1)
+                       for month in table['month']]
     previous = table[cols].rename(columns={
         'month': 'before', 'rows': 'rows_before',
         'views_per_day': 'views_per_day_before', 'n_min': 'n_min_before'})
@@ -77,8 +81,10 @@ def release_flags(monthly, label_sets):
     changes['views_z'] = modified_z(np.log(changes['views_per_day']
                                            / changes['views_per_day_before']))
     sets = dict(zip(label_sets['month'], label_sets['labels']))
-    changes['labels_changed'] = [sets.get(m) != sets.get(b) for m, b in
-                                 zip(changes['month'], changes['before'])]
+    changes['labels_changed'] = [
+        sets.get(month) != sets.get(before)
+        for month, before in zip(changes['month'],
+                                 changes['before'])]
     changes['min_n_changed'] = changes['n_min'] != changes['n_min_before']
     reasons = []
     for _, row in changes.iterrows():
@@ -99,7 +105,7 @@ def release_flags(monthly, label_sets):
     return changes, flags
 
 
-# ------------------------------------------------------------ robustness ----
+# ----------------------------------------------------- stability reruns ----
 SHARE_VARIANTS = {
     'baseline': {},
     'Main_Page included': {'include_main_page': True},
@@ -120,7 +126,7 @@ def verdict(baseline, value):
     Returns
     -------
     str
-        ``robust``, ``direction holds, size differs``, ``direction
+        ``stable``, ``direction holds, size differs``, ``direction
         reverses``, ``no change in baseline`` or ``not measurable`` (no
         pairs left under that variant).
     """
@@ -130,13 +136,13 @@ def verdict(baseline, value):
         return 'no change in baseline'
     if np.sign(value) != np.sign(baseline):
         return 'direction reverses'
-    low, high = config.ROBUST_RATIO
+    low, high = config.STABLE_RATIO
     if low <= value / baseline <= high:
-        return 'robust'
+        return 'stable'
     return 'direction holds, size differs'
 
 
-def robustness(spark, early, late):
+def stability_reruns(spark, early, late):
     """Rerun the main findings under every handling choice.
 
     Parameters
@@ -187,20 +193,22 @@ def robustness(spark, early, late):
     base = table[table['variant'] == 'baseline'].set_index('finding')[
         'value_pp']
     table['baseline_pp'] = table['finding'].map(base)
-    table['verdict'] = [verdict(b, v) if name != 'baseline' else 'baseline'
-                        for b, v, name in zip(table['baseline_pp'],
-                                              table['value_pp'],
-                                              table['variant'])]
+    table['verdict'] = [
+        verdict(base_value, value)
+        if name != 'baseline' else 'baseline'
+        for base_value, value, name in zip(table['baseline_pp'],
+                                           table['value_pp'],
+                                           table['variant'])]
     return table
 
 
-def robustness_summary(table):
+def stability_summary(table):
     """One line per finding: does it survive every variant?
 
     Parameters
     ----------
     table : pandas.DataFrame
-        Output of :func:`robustness`.
+        Output of :func:`stability_reruns`.
 
     Returns
     -------
@@ -212,11 +220,11 @@ def robustness_summary(table):
         others = group[group['variant'] != 'baseline']
         verdicts = set(others['verdict']) - {'not measurable'}
         if 'direction reverses' in verdicts:
-            overall = 'not robust (direction reverses)'
+            overall = 'not stable (direction reverses)'
         elif verdicts == {'no change in baseline'}:
             overall = 'no change in baseline'
-        elif verdicts <= {'robust'}:
-            overall = 'robust'
+        elif verdicts and verdicts <= {'stable'}:
+            overall = 'stable'
         else:
             overall = 'direction holds; size varies'
         if 'not measurable' in set(others['verdict']):
@@ -262,8 +270,8 @@ def integrity_checks(spark, monthly, monthly_cohort, funnel_table, files,
     routes = route_columns()
     route_sum = ' + '.join(routes)
     ge_checks = ' OR '.join(
-        f'n_{r}{s} > n_{r}' for r in config.ROUTES
-        for s, m in config.THRESHOLDS if m)
+        f'n_{route}{suffix} > n_{route}' for route in config.ROUTES
+        for suffix, minimum in config.THRESHOLDS if minimum)
     article = spark.sql(f"""
         SELECT SUM(CASE WHEN n_total <> {route_sum} + n_unmapped
                         THEN 1 ELSE 0 END) AS total_mismatch,
@@ -277,9 +285,9 @@ def integrity_checks(spark, monthly, monthly_cohort, funnel_table, files,
     analysis = monthly_cohort[~monthly_cohort['is_main_page']][routes]
     share_sums = shares.groupby('month')['share'].sum()
     rows = [
-        ('Monthly files found', len(files), config.EXPECTED_FILES, None),
+        ('Monthly files found', len(files), config.FILES_IN_ARCHIVE, None),
         ('Rows in all files', int(monthly['rows'].sum()),
-         config.EXPECTED_ROWS, None),
+         config.ROWS_IN_ARCHIVE, None),
         ('Articles whose route sums differ from their total',
          int(article['total_mismatch']), 0, True),
         ('Articles where a thresholded sum exceeds the full sum',
@@ -291,7 +299,7 @@ def integrity_checks(spark, monthly, monthly_cohort, funnel_table, files,
               .reindex(by_month.index)).sum()), 0, True),
         ('Pairs in the article table vs usable raw rows',
          int(article['pairs']), int(monthly['valid_rows'].sum()), True),
-        ('Requests analysed vs funnel result',
+        ('Requests analyzed vs funnel result',
          int(analysis.to_numpy().sum()),
          int(funnel_table['requests_kept'].iloc[-1]), True),
         ('Largest deviation of monthly shares from 100%',
@@ -308,8 +316,11 @@ def integrity_checks(spark, monthly, monthly_cohort, funnel_table, files,
     table = pd.DataFrame(rows, columns=['check', 'observed', 'expected',
                                         'strict'], dtype=object)
     table['passed'] = [
-        (abs(float(o) - float(e)) < 1e-6) if strict or o == e else
-        'differs (information)'
-        for o, e, strict in zip(table['observed'], table['expected'],
-                                table['strict'])]
+        (abs(float(observed) - float(expected))
+         < config.CHECK_TOLERANCE)
+        if strict or observed == expected
+        else 'differs (information)'
+        for observed, expected, strict in zip(table['observed'],
+                                              table['expected'],
+                                              table['strict'])]
     return table.drop(columns='strict')

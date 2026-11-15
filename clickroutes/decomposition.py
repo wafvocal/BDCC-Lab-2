@@ -43,9 +43,10 @@ def matched_months(months, early_year=None, late_year=None):
     early_year = early_year or config.EARLY_YEAR
     late_year = late_year or config.LATE_YEAR
     months = set(months)
-    common = sorted({m[5:] for m in months if m.startswith(f'{early_year}-')}
-                    & {m[5:] for m in months
-                       if m.startswith(f'{late_year}-')})
+    common = sorted({month[5:] for month in months
+                     if month.startswith(f'{early_year}-')}
+                    & {month[5:] for month in months
+                       if month.startswith(f'{late_year}-')})
     return ([f'{early_year}-{mm}' for mm in common],
             [f'{late_year}-{mm}' for mm in common])
 
@@ -93,7 +94,7 @@ def decomposition_sql(early, late, routes=config.ROUTES, suffix='',
 
     def period(months):
         """Requests and search requests per day for each title."""
-        listed = ', '.join(f"'{m}'" for m in months)
+        listed = ', '.join(f"'{month}'" for month in months)
         return f"""
         SELECT curr, SUM(({total}) / days) AS v, SUM({search} / days) AS sv
         FROM article_routes
@@ -235,6 +236,78 @@ def by_cohort(terms):
     table = terms.groupby('cohort', as_index=False)[columns].sum()
     for column in columns:
         table[column.replace('_term', '_pp')] = 100 * table.pop(column)
-    order = {name: i for i, name in enumerate(config.COHORT_ORDER)}
+    order = {name: index for index, name in enumerate(config.COHORT_ORDER)}
     table['_o'] = table['cohort'].map(order)
     return table.sort_values('_o').drop(columns='_o').reset_index(drop=True)
+
+
+def matched_periods(months):
+    """Return the matched months of the two periods and print them.
+
+    Parameters
+    ----------
+    months : iterable of str
+        Months that have data.
+
+    Returns
+    -------
+    early, late : list of str
+        Output of :func:`matched_months`.
+
+    Raises
+    ------
+    ValueError
+        If the two comparison years share no calendar month, in which
+        case every period comparison would be empty.
+    """
+    early, late = matched_months(months)
+    if not early:
+        raise ValueError(
+            'No calendar month is present in both comparison years; '
+            'change EARLY_YEAR or LATE_YEAR in clickroutes/config.py.')
+    listed = ', '.join(month[5:] for month in early)
+    print(f'Matched months ({len(early)} per period): {listed} '
+          f'of {config.EARLY_YEAR} and {config.LATE_YEAR}')
+    return early, late
+
+
+def decompose_all(spark, early, late):
+    """Run the decomposition for the baseline and every variant.
+
+    Parameters
+    ----------
+    spark : pyspark.sql.SparkSession
+        Running session with ``article_routes`` and ``rank_full``
+        registered.
+    early, late : list of str
+        Matched months of the two periods.
+
+    Returns
+    -------
+    terms : dict of pandas.DataFrame
+        Output of :func:`decompose` for each name in ``VARIANTS``.
+    summaries : pandas.DataFrame
+        One row of :func:`summarize` per variant, baseline first.
+    """
+    terms = {name: decompose(spark, early, late, name)
+             for name in VARIANTS}
+    summaries = pd.concat([summarize(table, name)
+                           for name, table in terms.items()],
+                          ignore_index=True)
+    return terms, summaries
+
+
+def as_measures(summary):
+    """Turn a one-row summary into a two-column table for display.
+
+    Parameters
+    ----------
+    summary : pandas.DataFrame
+        One row of :func:`summarize`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Columns ``measure`` and ``value``, one row per summary column.
+    """
+    return summary.T.reset_index().set_axis(['measure', 'value'], axis=1)

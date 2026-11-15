@@ -18,6 +18,7 @@ import pyspark
 from pyspark.sql import SparkSession
 
 from . import config
+from .preparation import dir_size
 
 
 def _read_number(path):
@@ -65,7 +66,7 @@ def available_cores():
 
 
 def available_memory_gb():
-    """Return the memory limit of this container in GiB.
+    """Return the memory limit of this container in binary GB.
 
     Returns
     -------
@@ -83,7 +84,7 @@ def available_memory_gb():
         pages = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
         return pages / 2 ** 30
     except (ValueError, OSError, AttributeError):
-        return 8.0
+        return config.FALLBACK_MEMORY_GB
 
 
 def choose_spark_tmp():
@@ -168,7 +169,8 @@ def start_spark(app_name='bdcc-lab2-clickstream'):
     """
     cores = min(available_cores(), config.MAX_CORES)
     memory = available_memory_gb()
-    driver_gb = int(np.clip(memory * 0.5, config.MIN_DRIVER_MEMORY_GB,
+    driver_gb = int(np.clip(memory * config.DRIVER_MEMORY_SHARE,
+                            config.MIN_DRIVER_MEMORY_GB,
                             config.MAX_DRIVER_MEMORY_GB))
     partitions = cores * config.SHUFFLE_PARTITIONS_PER_CORE
     tmp_dir = choose_spark_tmp()
@@ -256,11 +258,37 @@ def environment_table(spark, settings):
         ('Matplotlib', matplotlib.__version__),
         ('Spark master', spark.sparkContext.master),
         ('Cores used', settings['cores']),
-        ('Container memory (GiB)', settings['container_memory_gb']),
-        ('Driver memory (GiB)', settings['driver_memory_gb']),
+        ('Container memory (GB)', settings['container_memory_gb']),
+        ('Driver memory (GB)', settings['driver_memory_gb']),
         ('Shuffle partitions', settings['shuffle_partitions']),
         ('Adaptive query execution', 'on'),
         ('Parquet codec (kept table)', settings['parquet_codec']),
         ('Spill folder', settings['spill_folder']),
     ]
     return pd.DataFrame(rows, columns=['item', 'value']).astype(str)
+
+
+def stop_spark(spark, settings):
+    """Stop Spark and remove the temporary files of the run.
+
+    The stage holds pair-level Parquet and is rebuilt on demand, so it
+    is always removed. The work folder holds the kept table, so it is
+    kept unless ``config.DELETE_WORK_DIR_AT_END`` is set.
+
+    Parameters
+    ----------
+    spark : pyspark.sql.SparkSession
+        Session to stop.
+    settings : dict
+        Second value returned by :func:`start_spark`.
+    """
+    spark.stop()
+    shutil.rmtree(config.STAGE_DIR, ignore_errors=True)
+    shutil.rmtree(settings['spill_path'], ignore_errors=True)
+    if config.DELETE_WORK_DIR_AT_END:
+        shutil.rmtree(config.WORK_DIR, ignore_errors=True)
+        print('Deleted the private work folder.')
+        return
+    gigabytes = dir_size(config.WORK_DIR) / 2 ** 30
+    print(f'Kept the work folder {config.display_path(config.WORK_DIR)} '
+          f'({gigabytes:.1f} GB) for the next run.')

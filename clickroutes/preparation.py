@@ -7,7 +7,7 @@ types, duplicates, the distribution of ``n``), and each month is then
 aggregated into the month x article x route table that all later analysis
 reads. Keeping pair-level Parquet for every month would need about
 30 GB x 1.7, above the 50 GB quota, so the stage is deleted after each
-batch, which is the game plan's fallback. The folder size is checked
+batch, which is the alternative. The folder size is checked
 after every month and the run stops before the quota is reached.
 
 Finished months are recorded in ``tables/done``, so an interrupted run
@@ -24,18 +24,18 @@ from pathlib import Path
 
 import pandas as pd
 from pyspark.sql import DataFrame, Window
-from pyspark.sql import functions as F
-from pyspark.sql import types as T
+from pyspark.sql import functions as funcs
+from pyspark.sql import types as spark_types
 
 from . import config
 from .routes import ROUTE_CASE_SQL
 
-RAW_SCHEMA = T.StructType([
-    T.StructField('prev', T.StringType(), True),
-    T.StructField('curr', T.StringType(), True),
-    T.StructField('type', T.StringType(), True),
-    T.StructField('n', T.LongType(), True),
-    T.StructField('_corrupt_record', T.StringType(), True),
+RAW_SCHEMA = spark_types.StructType([
+    spark_types.StructField('prev', spark_types.StringType(), True),
+    spark_types.StructField('curr', spark_types.StringType(), True),
+    spark_types.StructField('type', spark_types.StringType(), True),
+    spark_types.StructField('n', spark_types.LongType(), True),
+    spark_types.StructField('_corrupt_record', spark_types.StringType(), True),
 ])
 TABLES = ('profile', 'labels', 'n_bins', 'duplicates', 'duplicate_examples',
           'top_prev', 'bad_rows')
@@ -87,15 +87,15 @@ def valid_row():
         True when the line parsed into all four fields and ``prev``,
         ``curr`` and ``n`` are present.
     """
-    return (F.col('_corrupt_record').isNull()
-            & F.col('prev').isNotNull()
-            & F.col('curr').isNotNull()
-            & F.col('n').isNotNull())
+    return (funcs.col('_corrupt_record').isNull()
+            & funcs.col('prev').isNotNull()
+            & funcs.col('curr').isNotNull()
+            & funcs.col('n').isNotNull())
 
 
 def _is_label():
     """Spark condition for a mapped referrer label such as other-search."""
-    return F.col('prev').startswith('other-')
+    return funcs.col('prev').startswith('other-')
 
 
 # ------------------------------------------------------------ discovery ----
@@ -198,7 +198,7 @@ def read_raw(spark, path, month):
             .option('columnNameOfCorruptRecord', '_corrupt_record')
             .schema(RAW_SCHEMA)
             .csv(path)
-            .withColumn('month', F.lit(month)))
+            .withColumn('month', funcs.lit(month)))
 
 
 def stage_batch(spark, batch):
@@ -222,58 +222,63 @@ def stage_batch(spark, batch):
 # ------------------------------------------------------------ profiling ----
 def _profile_aggregations():
     """Aggregations for the per-month profile of the raw rows."""
-    n = F.col('n')
-    curr_main = F.col('curr') == config.EXCLUDED_TITLE
+    views = funcs.col('n')
+    curr_main = funcs.col('curr') == config.EXCLUDED_TITLE
     valid = valid_row()
     expected = list(config.LABEL_TO_ROUTE)
-    unmapped = valid & _is_label() & ~F.col('prev').isin(expected)
-    quantiles = ', '.join(str(q) for q in QUANTILES)
+    unmapped = valid & _is_label() & ~funcs.col('prev').isin(expected)
+    quantiles = ', '.join(str(quantile) for quantile in QUANTILES)
 
     def count_if(condition):
         """Number of rows where ``condition`` holds."""
-        return F.sum(F.when(condition, 1).otherwise(0))
+        return funcs.sum(funcs.when(condition, 1).otherwise(0))
 
     def views_if(condition):
         """Sum of ``n`` over rows where ``condition`` holds."""
-        return F.sum(F.when(condition, n).otherwise(F.lit(0)))
+        return funcs.sum(funcs.when(condition, views).otherwise(funcs.lit(0)))
 
     return [
-        F.count(F.lit(1)).alias('rows'),
-        count_if(F.col('_corrupt_record').isNotNull()).alias(
+        funcs.count(funcs.lit(1)).alias('rows'),
+        count_if(funcs.col('_corrupt_record').isNotNull()).alias(
             'rows_malformed'),
-        count_if(F.col('prev').isNull()).alias('null_prev'),
-        count_if(F.col('curr').isNull()).alias('null_curr'),
-        count_if(F.col('type').isNull()).alias('null_type'),
-        count_if(F.col('n').isNull()).alias('null_n'),
-        count_if(F.trim(F.col('prev')) == '').alias('blank_prev'),
-        count_if(F.trim(F.col('curr')) == '').alias('blank_curr'),
+        count_if(funcs.col('prev').isNull()).alias('null_prev'),
+        count_if(funcs.col('curr').isNull()).alias('null_curr'),
+        count_if(funcs.col('type').isNull()).alias('null_type'),
+        count_if(funcs.col('n').isNull()).alias('null_n'),
+        count_if(funcs.trim(funcs.col('prev')) == '').alias('blank_prev'),
+        count_if(funcs.trim(funcs.col('curr')) == '').alias('blank_curr'),
         count_if(~valid).alias('rows_invalid'),
-        views_if(~valid & n.isNotNull()).alias('n_invalid'),
-        F.sum(n).alias('n_sum'),
-        F.min(n).alias('n_min'),
-        F.max(n).alias('n_max'),
-        F.avg(n).alias('n_mean'),
-        F.expr(f'percentile_approx(n, array({quantiles}), '
-               f'{config.PERCENTILE_ACCURACY})').alias('n_quantiles'),
-        F.approx_count_distinct('prev', 0.01).alias('prev_distinct'),
-        F.approx_count_distinct(
-            F.when(~_is_label(), F.col('prev')), 0.01).alias(
-                'prev_articles'),
-        F.approx_count_distinct('curr', 0.01).alias('curr_distinct'),
+        views_if(~valid & views.isNotNull()).alias('n_invalid'),
+        funcs.sum(views).alias('n_sum'),
+        funcs.min(views).alias('n_min'),
+        funcs.max(views).alias('n_max'),
+        funcs.avg(views).alias('n_mean'),
+        funcs.expr(f'percentile_approx(n, array({quantiles}), '
+                   f'{config.PERCENTILE_ACCURACY})')
+        .alias('n_quantiles'),
+        funcs.approx_count_distinct('prev', config.DISTINCT_RSD)
+        .alias('prev_distinct'),
+        funcs.approx_count_distinct(
+            funcs.when(~_is_label(), funcs.col('prev')),
+            config.DISTINCT_RSD).alias('prev_articles'),
+        funcs.approx_count_distinct('curr', config.DISTINCT_RSD)
+        .alias('curr_distinct'),
         count_if(unmapped).alias('rows_unmapped'),
         views_if(unmapped).alias('n_unmapped'),
         count_if(valid & curr_main & ~unmapped).alias('rows_main_page'),
         views_if(valid & curr_main & ~unmapped).alias('n_main_page'),
         views_if(valid & curr_main
-                 & (F.col('prev') == 'other-empty')).alias(
+                 & (funcs.col('prev') == 'other-empty')).alias(
                      'n_main_page_empty'),
-        views_if(valid & (F.col('prev') == config.EXCLUDED_TITLE)).alias(
+        views_if(valid & (funcs.col('prev') == config.EXCLUDED_TITLE)).alias(
             'n_from_main_page'),
-        count_if(valid & (n < 50)).alias('rows_lt50'),
-        views_if(valid & (n < 50)).alias('n_lt50'),
-        count_if(valid & (n < 100)).alias('rows_lt100'),
-        views_if(valid & (n < 100)).alias('n_lt100'),
-    ]
+    ] + [aggregation
+         for minimum in config.MIN_PAIR_COUNTS
+         for aggregation in (
+             count_if(valid & (views < minimum))
+             .alias(f'rows_lt{minimum}'),
+             views_if(valid & (views < minimum))
+             .alias(f'n_lt{minimum}'))]
 
 
 def profile_stage(spark):
@@ -290,73 +295,84 @@ def profile_stage(spark):
         Tables named as in :data:`TABLES`, each with a ``month`` column.
     """
     stage = spark.read.parquet(str(config.STAGE_DIR))
-    months = sorted(r.month for r in stage.select('month').distinct()
+    months = sorted(row.month for row in stage.select('month').distinct()
                     .collect())
     valid = valid_row()
     profile = stage.groupBy('month').agg(*_profile_aggregations()).toPandas()
     quantile_rows = profile.pop('n_quantiles').tolist()
-    for i, q in enumerate(QUANTILES):
-        profile[f'n_p{int(q * 100)}'] = [
-            row[i] if row is not None else None for row in quantile_rows]
+    for index, quantile in enumerate(QUANTILES):
+        profile[f'n_p{int(quantile * 100)}'] = [
+            row[index] if row is not None else None for row in quantile_rows]
 
-    label = (F.when(F.col('prev').isNull(), F.lit('(null)'))
-             .when(_is_label(), F.col('prev'))
-             .otherwise(F.lit('(article)')))
+    label = (funcs.when(funcs.col('prev').isNull(), funcs.lit('(null)'))
+             .when(_is_label(), funcs.col('prev'))
+             .otherwise(funcs.lit('(article)')))
     labels = (stage.groupBy('month', label.alias('prev_label'),
-                            F.coalesce('type', F.lit('(null)')).alias('type'),
+                            funcs.coalesce('type',
+                                           funcs.lit('(null)'))
+                            .alias('type'),
                             valid.alias('valid'))
-              .agg(F.count(F.lit(1)).alias('rows'), F.sum('n').alias('n'))
+              .agg(funcs.count(funcs.lit(1)).alias('rows'),
+                   funcs.sum('n').alias('n'))
               .toPandas())
 
-    n_bins = (stage.where(valid & (F.col('n') > 0))
+    n_bins = (stage.where(valid & (funcs.col('n') > 0))
               .groupBy('month',
-                       F.floor(F.log2('n')).cast('int').alias('log2_bin'))
-              .agg(F.count(F.lit(1)).alias('rows'), F.sum('n').alias('n'))
+                       funcs.floor(funcs.log2('n')).cast('int')
+                       .alias('log2_bin'))
+              .agg(funcs.count(funcs.lit(1)).alias('rows'),
+                   funcs.sum('n').alias('n'))
               .toPandas())
 
     # Duplicates: shuffle only a 64-bit hash of (month, prev, curr), then
     # look at the actual titles for the few hashes seen more than once.
     # A hash collision can only add a candidate, never hide a duplicate,
     # and the second grouping on the real titles removes any collision.
-    pair_hash = F.xxhash64('month', 'prev', 'curr').alias('pair_hash')
+    pair_hash = funcs.xxhash64('month', 'prev', 'curr').alias('pair_hash')
     repeated = (stage.where(valid).select(pair_hash)
                 .groupBy('pair_hash').count()
-                .where(F.col('count') > 1).select('pair_hash').cache())
+                .where(funcs.col('count') > 1).select('pair_hash').cache())
     pairs = (stage.where(valid).withColumn('pair_hash', pair_hash)
              .join(repeated, 'pair_hash')
              .groupBy('month', 'prev', 'curr')
-             .agg(F.count(F.lit(1)).alias('rows'), F.sum('n').alias('n'),
-                  (F.min('type') != F.max('type')).alias('type_differs'),
-                  (F.min('n') == F.max('n')).alias('same_n'))
-             .where(F.col('rows') > 1)
+             .agg(funcs.count(funcs.lit(1)).alias('rows'),
+                  funcs.sum('n').alias('n'),
+                  (funcs.min('type') != funcs.max('type'))
+                  .alias('type_differs'),
+                  (funcs.min('n') == funcs.max('n')).alias('same_n'))
+             .where(funcs.col('rows') > 1)
              .cache())
-    identical = ~F.col('type_differs') & F.col('same_n')
+    identical = ~funcs.col('type_differs') & funcs.col('same_n')
     duplicates = (pairs.groupBy('month')
-                  .agg(F.count(F.lit(1)).alias('duplicate_pairs'),
-                       F.sum(F.col('rows') - 1).alias('extra_rows'),
-                       F.sum('n').alias('n_in_duplicate_pairs'),
-                       F.sum(F.col('type_differs').cast('int')).alias(
+                  .agg(funcs.count(funcs.lit(1)).alias('duplicate_pairs'),
+                       funcs.sum(funcs.col('rows') - 1).alias('extra_rows'),
+                       funcs.sum('n').alias('n_in_duplicate_pairs'),
+                       funcs.sum(funcs.col('type_differs').cast('int')).alias(
                            'pairs_type_differs'),
-                       F.sum(identical.cast('int')).alias(
+                       funcs.sum(identical.cast('int')).alias(
                            'pairs_identical'))
                   .toPandas())
-    duplicate_examples = (pairs.orderBy(F.desc('n')).limit(20).toPandas())
+    # Ties in n are broken by month and titles, so the examples are
+    # the same on every run
+    duplicate_examples = (pairs.orderBy(funcs.desc('n'), 'month',
+                                        'prev', 'curr')
+                          .limit(config.DUPLICATE_EXAMPLES).toPandas())
     pairs.unpersist()
     repeated.unpersist()
     duplicates = (pd.DataFrame({'month': months})
                   .merge(duplicates, on='month', how='left').fillna(0))
 
-    ranked = Window.partitionBy('month').orderBy(F.desc('n'), 'prev')
+    ranked = Window.partitionBy('month').orderBy(funcs.desc('n'), 'prev')
     top_prev = (stage.where(valid & ~_is_label())
-                .groupBy('month', 'prev').agg(F.sum('n').alias('n'))
-                .withColumn('rank', F.row_number().over(ranked))
-                .where(F.col('rank') <= 10)
+                .groupBy('month', 'prev').agg(funcs.sum('n').alias('n'))
+                .withColumn('rank', funcs.row_number().over(ranked))
+                .where(funcs.col('rank') <= config.TOP_REFERRERS)
                 .toPandas())
 
     bad_rows = (stage.where(~valid)
                 .select('month', 'prev', 'curr', 'type', 'n',
                         '_corrupt_record')
-                .limit(50).toPandas())
+                .limit(config.BAD_ROW_EXAMPLES).toPandas())
     return {'profile': profile, 'labels': labels, 'n_bins': n_bins,
             'duplicates': duplicates,
             'duplicate_examples': duplicate_examples,
@@ -467,7 +483,7 @@ def analysis_key(**settings):
         Converted months, the time each finished, and the settings.
     """
     folder = config.TABLE_DIR / 'done'
-    stamps = {p.stem: round(p.stat().st_mtime) for p in
+    stamps = {path.stem: round(path.stat().st_mtime) for path in
               sorted(folder.glob('*.json'))} if folder.exists() else {}
     return {'months': stamps, 'settings': settings}
 
@@ -485,27 +501,31 @@ def article_aggregations():
         ``n_unmapped`` (unexpected labels), ``n_empty`` (other-empty only)
         and ``n_link_other`` (article referrer without a link).
     """
-    n = F.col('n')
-    route = F.col('route')
-    zero = F.lit(0)
-    aggregations = [F.sum(n).alias('n_total'),
-                    F.count(F.lit(1)).alias('pairs')]
+    views = funcs.col('n')
+    route = funcs.col('route')
+    zero = funcs.lit(0)
+    aggregations = [funcs.sum(views).alias('n_total'),
+                    funcs.count(funcs.lit(1)).alias('pairs')]
     for suffix, minimum in config.THRESHOLDS:
-        keep = F.lit(True) if minimum is None else n >= minimum
+        keep = funcs.lit(True) if minimum is None else views >= minimum
         for name in config.ROUTES:
             aggregations.append(
-                F.sum(F.when(keep & (route == name), n).otherwise(zero))
+                funcs.sum(funcs.when(keep & (route == name),
+                                     views).otherwise(zero))
                 .alias(f'n_{name}{suffix}'))
         if minimum is not None:
             aggregations.append(
-                F.sum(F.when(keep, 1).otherwise(0)).alias(f'pairs{suffix}'))
-    link_other = (route == 'link') & (F.col('type') == 'other')
+                funcs.sum(funcs.when(keep, 1).otherwise(0))
+                .alias(f'pairs{suffix}'))
+    link_other = (route == 'link') & (funcs.col('type') == 'other')
     aggregations += [
-        F.sum(F.when(route == 'unmapped', n).otherwise(zero)).alias(
-            'n_unmapped'),
-        F.sum(F.when(F.col('prev') == 'other-empty', n).otherwise(zero))
+        funcs.sum(funcs.when(route == 'unmapped', views)
+                  .otherwise(zero)).alias('n_unmapped'),
+        funcs.sum(funcs.when(funcs.col('prev') == 'other-empty',
+                             views).otherwise(zero))
         .alias('n_empty'),
-        F.sum(F.when(link_other, n).otherwise(zero)).alias('n_link_other'),
+        funcs.sum(funcs.when(link_other, views).otherwise(zero))
+        .alias('n_link_other'),
     ]
     return aggregations
 
@@ -523,12 +543,12 @@ def aggregate_month(spark, month, codec):
         Parquet compression codec.
     """
     stage = (spark.read.parquet(str(config.STAGE_DIR))
-             .where(F.col('month') == month))
+             .where(funcs.col('month') == month))
     routed = (stage.where(valid_row())
-              .withColumn('route', F.expr(ROUTE_CASE_SQL)))
+              .withColumn('route', funcs.expr(ROUTE_CASE_SQL)))
     table = routed.groupBy('curr').agg(*article_aggregations())
     out = config.ARTICLE_DIR / f'month={month}'
-    (table.coalesce(config.FILES_PER_MONTH).write.mode('overwrite')
+    (table.coalesce(config.PARQUET_FILES_PER_MONTH).write.mode('overwrite')
      .option('compression', codec).parquet(str(out)))
 
 
@@ -550,7 +570,7 @@ def conversion_log():
         Rows, sizes and seconds for each finished month.
     """
     folder = config.TABLE_DIR / 'done'
-    records = [json.loads(p.read_text()) for p in
+    records = [json.loads(path.read_text()) for path in
                sorted(folder.glob('*.json'))] if folder.exists() else []
     return pd.DataFrame(records)
 

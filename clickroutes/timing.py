@@ -4,6 +4,8 @@ from contextlib import contextmanager
 
 import pandas as pd
 
+from . import config
+
 _RECORDS = []
 
 
@@ -29,19 +31,20 @@ def timed(step):
                          'seconds': time.perf_counter() - start})
 
 
-def timing_table(top=15):
+def timing_table(top=None):
     """List the slowest timed steps of this run.
 
     Parameters
     ----------
-    top : int
-        Number of rows to keep.
+    top : int, optional
+        Number of rows to keep; ``config.TIMING_ROWS`` when omitted.
 
     Returns
     -------
     pandas.DataFrame
         Columns ``step``, ``minutes`` and ``share of timed run (%)``.
     """
+    top = config.TIMING_ROWS if top is None else top
     table = pd.DataFrame(_RECORDS, columns=['step', 'seconds'])
     if table.empty:
         return table

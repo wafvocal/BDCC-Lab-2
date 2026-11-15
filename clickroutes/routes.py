@@ -7,7 +7,7 @@ prefix that marks the mapped referrer labels.
 """
 import numpy as np
 import pandas as pd
-from pyspark.sql import functions as F
+from pyspark.sql import functions as funcs
 
 from . import config
 
@@ -37,8 +37,10 @@ def register_article_view(spark, name='article_routes'):
         The table with an added ``days`` column (days in the month).
     """
     table = spark.read.parquet(str(config.ARTICLE_DIR))
-    first_day = F.to_date(F.concat(F.col('month'), F.lit('-01')))
-    table = table.withColumn('days', F.dayofmonth(F.last_day(first_day)))
+    first_day = funcs.to_date(
+        funcs.concat(funcs.col('month'), funcs.lit('-01')))
+    table = table.withColumn(
+        'days', funcs.dayofmonth(funcs.last_day(first_day)))
     table.createOrReplaceTempView(name)
     return table
 
@@ -165,7 +167,7 @@ def period_change(shares, early, late, by=('route',)):
         per day in each period and its percentage change.
     """
     keys = list(by)
-    outer = [k for k in keys if k != 'route']
+    outer = [column for column in keys if column != 'route']
     table = shares[shares['month'].isin(list(early) + list(late))].copy()
     table['period'] = np.where(table['month'].isin(early), 'early', 'late')
     sums = (table.groupby(keys + ['period'])['views_per_day'].sum()
@@ -186,7 +188,22 @@ def period_change(shares, early, late, by=('route',)):
     result['views_change_%'] = 100 * (result['views_per_day_late']
                                       / result['views_per_day_early'] - 1)
     result = result.reset_index()
-    order = {route: i for i, route in enumerate(config.ROUTES)}
+    order = {route: index for index, route in enumerate(config.ROUTES)}
     result['_order'] = result['route'].map(order)
     result = result.sort_values(outer + ['_order'])
     return result.drop(columns='_order').reset_index(drop=True)
+
+
+def search_line(change):
+    """Print the change in search share and in search volume.
+
+    Parameters
+    ----------
+    change : pandas.DataFrame
+        Output of :func:`period_change` over all requests.
+    """
+    search = change.set_index('route').loc['search']
+    print(f'Search share: {search["share_early_%"]:.1f}% '
+          f'({config.EARLY_YEAR}) to {search["share_late_%"]:.1f}% '
+          f'({config.LATE_YEAR}), {search["change_pp"]:+.2f} pp; '
+          f'search requests per day {search["views_change_%"]:+.1f}%')
