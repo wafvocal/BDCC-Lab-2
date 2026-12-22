@@ -9,8 +9,6 @@ plain subtitle. Lines break at missing months instead of
 joining across them, and the two reference events are drawn as thin
 annotations, not as causes.
 """
-import textwrap
-
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
@@ -166,107 +164,212 @@ def _end_labels(ax, items):
 
 
 # ------------------------------------------------------------- figure 1 ----
-def _box(ax, left, bottom, width, height, title, body, face, edge,
-         footer='', dark=False):
-    """Draw one rounded box: a bold title, wrapped text and a footer.
+# The diagram shares its layout and tints with the pipeline figures of the
+# other course projects: a tinted panel per phase, white-edged step cards
+# with the real counts of each step, one neutral card for the hand-off
+# between phases, and ink-colored arrows. Tints group steps only; they are
+# kept apart from the route colors, which always mean a route.
+PANEL_TINTS = {
+    'prep': {'panel': '#f3f6fb', 'card': '#e3eaf4', 'edge': '#7f9bc4',
+             'title': '#1f3b63'},
+    'describe': {'panel': '#f1f8f5', 'card': '#dcefe7', 'edge': '#6fae96',
+                 'title': '#1e5a44'},
+    'attribute': {'panel': '#fdf8ee', 'card': '#f8eacb', 'edge': '#d4a548',
+                  'title': '#71500f'},
+    'reliability': {'panel': '#f6f3fb', 'card': '#e7dff5',
+                    'edge': '#a48fd1', 'title': '#4b3384'},
+}
+FLOW_INK = '#4a4f57'
+FLOW_EDGE = '#6b6f76'
 
-    The text is wrapped to the box width less a margin on each side,
-    so no line reaches the border.
+
+def _panel(ax, left, bottom, width, height, tint, title, sections,
+           indent=2.0):
+    """A tinted phase panel with its name and report sections.
+
+    ``indent`` moves the name right of an arrow that enters the panel.
     """
-    ax.add_patch(FancyBboxPatch((left, bottom), width, height,
-                                boxstyle='round,pad=0,rounding_size=1.2',
-                                fc=face, ec=edge, lw=1.0))
-    title_color = '#ffffff' if dark else INK
-    body_color = '#ffffff' if dark else INK_2
+    colors = PANEL_TINTS[tint]
+    ax.add_patch(FancyBboxPatch(
+        (left, bottom), width, height,
+        boxstyle='round,pad=0,rounding_size=1.4',
+        fc=colors['panel'], ec=colors['edge'], lw=1.1, alpha=1, zorder=0))
+    ax.text(left + indent, bottom + height - 1.6, title, ha='left', va='top',
+            fontsize=12, weight='bold', color=colors['title'])
+    ax.text(left + indent, bottom + height - 4.3, sections, ha='left',
+            va='top', fontsize=9, color=colors['title'])
+
+
+def _card(ax, left, bottom, width, height, title, body, tint=None):
+    """One step: a bold name over at most three short lines of detail.
+
+    Lines are broken by hand in the body text, so every card keeps the
+    same height and no line is cut mid-phrase.
+    """
+    if tint is None:
+        face, edge = '#ffffff', FLOW_EDGE
+    else:
+        face, edge = PANEL_TINTS[tint]['card'], PANEL_TINTS[tint]['edge']
+    ax.add_patch(FancyBboxPatch(
+        (left, bottom), width, height,
+        boxstyle='round,pad=0,rounding_size=1.0',
+        fc=face, ec=edge, lw=1.1, zorder=2))
     middle = left + width / 2
-    # About 1.45 characters of body text fit in one horizontal unit
-    wrapped = textwrap.fill(body, max(12, int((width - 4) * 1.6)))
-    ax.text(middle, bottom + height - 2.2, title, ha='center', va='top',
-            fontsize=10.5, weight='bold', color=title_color)
-    ax.text(middle, bottom + height - 5.6, wrapped, ha='center',
-            va='top', fontsize=8.8, color=body_color, linespacing=1.4)
-    if footer:
-        ax.text(middle, bottom + 1.8, footer, ha='center', va='bottom',
-                fontsize=8.2, color=POSITIVE, weight='bold')
+    lines = body.count('\n') + 1 if body else 0
+    # Title and body are centered as one block inside the card
+    block = 1.9 + (1.75 * lines if lines else 0)
+    top = bottom + (height + block) / 2
+    ax.text(middle, top, title, ha='center', va='top', fontsize=10,
+            weight='bold', color=INK, zorder=3)
+    if body:
+        ax.text(middle, top - 2.15, body, ha='center', va='top',
+                fontsize=8.4, color=INK_2, linespacing=1.45, zorder=3)
 
 
-def _arrow(ax, start, end):
-    """Plain arrow between two points."""
-    ax.annotate('', xy=end, xytext=start,
-                arrowprops={'arrowstyle': '-|>', 'color': MUTED, 'lw': 1.2,
-                            'shrinkA': 0, 'shrinkB': 0})
+def _flow(ax, points, dashed=False, head=True):
+    """An orthogonal connector through ``points``, with an arrowhead."""
+    style = (0, (4, 3)) if dashed else '-'
+    # With a head, the last segment is drawn by the arrow itself
+    line = points[:-1] if head else points
+    if len(line) > 1:
+        xs, ys = zip(*line)
+        ax.plot(xs, ys, color=FLOW_INK, lw=1.2, ls=style, zorder=1,
+                solid_capstyle='butt')
+    if head:
+        ax.annotate('', xy=points[-1], xytext=points[-2],
+                    arrowprops={'arrowstyle': '-|>,head_width=0.25,'
+                                'head_length=0.5', 'color': FLOW_INK,
+                                'lw': 1.2, 'ls': style, 'shrinkA': 0,
+                                'shrinkB': 0},
+                    zorder=1)
+
+
+def _edge_label(ax, x, y, text, ha='left'):
+    """Small italic label beside a connector."""
+    ax.text(x, y, text, ha=ha, va='center', fontsize=8.6,
+            style='italic', color=INK_2, zorder=3)
 
 
 def pipeline_diagram():
-    """Figure 1: the pipeline, from the raw files to the answer.
+    """Figure 1: the pipeline, from the raw files to the four analyses.
 
-    The diagram shows the flow only: three preparation steps, the four
-    analyses numbered as the parts of the question with the section
-    that reports each, and the answer they lead to.
+    Preparation runs once in Spark and ends in one month x article x
+    route table. That table feeds the description of the route mix,
+    the attribution of the change in search share, and the reruns of
+    every headline finding. Each card carries the counts of its step,
+    taken from the reported run (Tables 5, 6, 13 and 15), and each panel
+    names the sections that report it.
 
     Returns
     -------
     matplotlib.figure.Figure
         The diagram.
     """
-    fig, ax = plt.subplots(figsize=(11.5, 6.4))
-    ax.set_xlim(0, 100)
-    ax.set_ylim(0, 66)
+    # One unit is a tenth of an inch on both axes, so cards keep their
+    # proportions and text sizes are predictable
+    fig, ax = plt.subplots(figsize=(11.0, 9.4))
+    fig.subplots_adjust(0, 0, 1, 1)
+    ax.set_xlim(0, 110)
+    ax.set_ylim(0, 94)
     ax.axis('off')
-    margin, span = 4.0, 92.0
+    left_edge, right_edge = 1.5, 108.5
+
+    # Preparation: five steps in one row
+    _panel(ax, left_edge, 70.5, right_edge - left_edge, 21.0, 'prep',
+           'Data preparation in Spark', 'Sections 4.2 to 4.4 and 6')
     steps = [
-        ('Read', '77 monthly files, 2.48 billion (referrer, article) '
-         'pairs'),
-        ('Profile and map', 'Check every row, then assign one of five '
-         'routes'),
-        ('Keep one table', 'Requests by month, article and route'),
+        ('Raw files', '77 gzip files, 29.9 GB\n2,479,590,236 rows'
+         '\n532.7 billion requests'),
+        ('Stage to Parquet', 'one task per file; stage\ndeleted after '
+         'each batch;\nrun stops at 40 GB'),
+        ('Profile every row', 'nulls, malformed lines,\nduplicates: 0 '
+         'unusable,\n73 duplicate rows'),
+        ('Map to five routes', 'one CASE on the referrer:\nsearch, link, '
+         'unattributed,\nWikimedia, external'),
+        ('Set Main_Page aside', '8,997,928 rows and 3.75%\nof requests '
+         'removed;\n2,470,592,308 rows kept'),
     ]
-    gap = 5.5
-    width = (span - gap * (len(steps) - 1)) / len(steps)
-    step_bottom, step_height = 45.0, 13.0
+    gap = 2.6
+    card_w = (right_edge - left_edge - 4.0 - gap * 4) / 5
+    card_h, card_y = 10.5, 72.5
     for index, (title, body) in enumerate(steps):
-        left = margin + index * (width + gap)
-        _box(ax, left, step_bottom, width, step_height, title, body,
-             '#f0efec', AXIS)
+        x = left_edge + 2.0 + index * (card_w + gap)
+        _card(ax, x, card_y, card_w, card_h, title, body, 'prep')
         if index:
-            _arrow(ax, (left - gap + 0.4, step_bottom + step_height / 2),
-                   (left - 0.4, step_bottom + step_height / 2))
-    analyses = [
-        ('(1) Route mix', 'Shares by month, and requests per day by route',
-         'Section 7.1'),
-        ('(2) Popularity cohorts', 'The top 100 articles against the '
-         'long tail', 'Section 7.2'),
-        ('(3) Sources of change', 'Same articles reached differently, '
-         'or readers moving', 'Section 7.3'),
-        ('(4) Stability', 'Every finding under other handling '
-         'choices', 'Section 8'),
+            _flow(ax, [(x - gap, card_y + card_h / 2),
+                       (x, card_y + card_h / 2)])
+    last_center = left_edge + 2.0 + 4 * (card_w + gap) + card_w / 2
+
+    # Hand-off: the one table that every analysis reads
+    table_w, table_h, table_y = 38.0, 7.5, 58.5
+    table_x = 55.0 - table_w / 2
+    _card(ax, table_x, table_y, table_w, table_h,
+          'Month \u00d7 article \u00d7 route table',
+          'requests per day; 9.25 GB, the only table read later')
+    _flow(ax, [(last_center, card_y), (last_center, table_y + table_h / 2),
+               (table_x + table_w, table_y + table_h / 2)])
+
+    # Analysis panels
+    an_y, an_h = 22.0, 29.5
+    col_w, top_y, low_y, an_card_h = 30.0, 34.0, 24.0, 7.5
+    # Names sit right of the arrow that enters each panel from above
+    _panel(ax, left_edge, an_y, 68.5, an_h, 'describe',
+           'Description of the route mix', 'Sections 7.1 and 7.2',
+           indent=2.5 + col_w / 2 + 2.0)
+    _panel(ax, 72.5, an_y, right_edge - 72.5, an_h, 'attribute',
+           'Attribution', 'Section 7.3')
+    columns = [
+        (left_edge + 2.5, 'describe',
+         ('(1) Route shares by month', 'window function over 77 months'),
+         ('Change from 2018 to 2025', '8 matched months in each year')),
+        (left_edge + 36.0, 'describe',
+         ('Rank titles once', 'top 10,000 by requests per day'),
+         ('(2) Shares by cohort', 'top 100 to 10,000 and long tail')),
+        (75.0, 'attribute',
+         ('Join 2018 and 2025', 'full outer join on title'),
+         ('(3) Four terms', 'within, between, entry, exit')),
     ]
-    gap_low = 4.0
-    width_low = (span - gap_low * (len(analyses) - 1)) / len(analyses)
-    low_bottom, low_height, bus = 17.0, 18.0, 39.0
-    centers = [margin + index * (width_low + gap_low) + width_low / 2
-               for index in range(len(analyses))]
-    # The kept table feeds every analysis, so one line leaves the last
-    # preparation step and branches to the four boxes below it
-    source = margin + (len(steps) - 1) * (width + gap) + width / 2
-    ax.plot([source, source], [step_bottom, bus], color=MUTED, lw=1.2)
-    ax.plot([centers[0], max(centers[-1], source)], [bus, bus],
-            color=MUTED, lw=1.2)
-    answer_top = 12.5
-    for center, (title, body, section) in zip(centers, analyses):
-        left = center - width_low / 2
-        _arrow(ax, (center, bus), (center, low_bottom + low_height + 0.3))
-        _box(ax, left, low_bottom, width_low, low_height, title, body,
-             '#e6effb', '#9ec5f4', footer=section)
-        _arrow(ax, (center, low_bottom), (center, answer_top + 0.3))
-    _box(ax, margin, 2.0, span, answer_top - 2.0, 'Answer',
-         'How the composition of arrival routes changed between '
-         'November 2017 and March 2026', '#1868c6', '#1868c6', dark=True)
-    ax.text(margin, step_bottom + step_height + 2.0,
-            'Preparation: one pass over the raw files, in Spark',
-            fontsize=9.5, color=INK_2, weight='bold')
-    ax.text(margin, bus + 1.3, 'Analysis: Spark SQL on the kept table',
-            fontsize=9.5, color=INK_2, weight='bold')
+    bus_y = 54.5
+    centers = [x + col_w / 2 for x, *_ in columns]
+    _flow(ax, [(55.0, table_y), (55.0, bus_y)], head=False)
+    ax.plot([centers[0], centers[-1]], [bus_y, bus_y], color=FLOW_INK,
+            lw=1.2, zorder=1)
+    for (x, tint, upper, lower), center in zip(columns, centers):
+        _flow(ax, [(center, bus_y), (center, top_y + an_card_h)])
+        _card(ax, x, top_y, col_w, an_card_h, *upper, tint=tint)
+        _flow(ax, [(center, top_y), (center, low_y + an_card_h)])
+        _card(ax, x, low_y, col_w, an_card_h, *lower, tint=tint)
+    # The cohorts also split the decomposition terms (Table 20); the
+    # dashed line runs in the gap between the two panels
+    gap_x = (left_edge + 68.5 + 72.5) / 2
+    _flow(ax, [(columns[1][0] + col_w, top_y + an_card_h / 2),
+               (gap_x, top_y + an_card_h / 2),
+               (gap_x, low_y + an_card_h / 2),
+               (columns[2][0], low_y + an_card_h / 2)], dashed=True)
+    _edge_label(ax, gap_x - 2.2, (top_y + low_y + an_card_h) / 2,
+                'by cohort', ha='right')
+
+    # Reliability: every headline finding rerun under five choices
+    rel_y, rel_h = 1.0, 17.5
+    _panel(ax, left_edge, rel_y, right_edge - left_edge, rel_h,
+           'reliability', '(4) Reliability of the findings',
+           'Section 8: 37 reruns of 9 findings, stable if same sign '
+           'and 0.5 to 2 times the baseline; totals reconciled')
+    variants = [
+        ('Main_Page included', 'home-page traffic back in'),
+        ('Attributed only', 'unattributed requests out'),
+        ('Floor of 50 requests', 'on every pair and month'),
+        ('Floor of 100 requests', 'on every pair and month'),
+        ('2018 ranking', 'cohorts fixed on 2018'),
+    ]
+    var_y, var_h = 3.0, 7.5
+    for index, (title, body) in enumerate(variants):
+        x = left_edge + 2.0 + index * (card_w + gap)
+        _card(ax, x, var_y, card_w, var_h, title, body, 'reliability')
+    for center in centers:
+        _flow(ax, [(center, low_y), (center, rel_y + rel_h)])
+    _edge_label(ax, centers[-1] - 1.0, 20.3,
+                'every headline finding rerun', ha='right')
     return fig
 
 
