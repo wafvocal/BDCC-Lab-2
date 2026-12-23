@@ -22,7 +22,7 @@ To read it without Jupyter, open it on
 [nbviewer](https://nbviewer.org/github/wafvocal/wikipedia-clickstream-referral-routes/blob/main/main.ipynb)
 or download [`main.html`](main.html).
 
-![Share of arrivals by route in each month](figures/fig06_route_shares.png)
+![Share of arrivals by route in the matched months of 2018 and 2025](figures/readme_route_change.png)
 
 ## Results
 
@@ -194,6 +194,7 @@ and the tests on every push.
 | `clickroutes/checks.py` | Release flags, sensitivity reruns and reconciliation |
 | `clickroutes/plots.py` | Every figure |
 | `figures/` | Saved figures |
+| `scripts/readme_figure.py` | Draws the chart at the top of this README from Table 17a |
 | `tests/` | Unit tests |
 
 ## Project history
