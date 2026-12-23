@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clickroutes"
+version = "1.0.0"
+description = "Referral routes into English Wikipedia from the monthly clickstream, with Spark"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pyspark>=4.1,<5",
+    "numpy>=1.26,<2",
+    "pandas>=2.2,<3",
+    "pyarrow>=18",
+    "matplotlib>=3.8",
+    "ipython",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[project.urls]
+Repository = "https://github.com/wafvocal/wikipedia-clickstream-referral-routes"
+
+[tool.setuptools]
+packages = ["clickroutes"]
+
+[tool.ruff]
+line-length = 79
+target-version = "py312"
+extend-exclude = ["*.ipynb"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "NPY"]
+ignore = ["B905"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

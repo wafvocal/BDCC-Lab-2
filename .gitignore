@@ -14,3 +14,14 @@ clickstream_work/
 spark-warehouse/
 metastore_db/
 derby.log
+
+# Local environments and editors
+.venv/
+venv/
+.env
+.vscode/
+.idea/
+.DS_Store
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
