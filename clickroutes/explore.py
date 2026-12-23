@@ -10,8 +10,13 @@ import numpy as np
 import pandas as pd
 
 from . import config
-from .preparation import (QUANTILES, analysis_key, cached_table,
-                          coverage_table, days_in_month)
+from .preparation import (
+    QUANTILES,
+    analysis_key,
+    cached_table,
+    coverage_table,
+    days_in_month,
+)
 
 LABEL_ORDER = ('other-search', 'other-empty', 'other-internal',
                'other-external', 'other-other', '(article)', '(null)')
